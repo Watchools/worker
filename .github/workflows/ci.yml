@@ -22,3 +22,15 @@ jobs:
         run: sh -n install.sh
       - name: Installer shellcheck
         run: shellcheck install.sh
+      # The only parse check install.ps1 gets; ubuntu runners ship pwsh.
+      - name: Windows installer syntax
+        run: |
+          if ! command -v pwsh >/dev/null; then
+            echo "pwsh not found; install.ps1 is not parsed"
+            exit 0
+          fi
+          pwsh -NoProfile -Command '
+            $errors = $null
+            $null = [System.Management.Automation.Language.Parser]::ParseFile("$PWD/install.ps1", [ref]$null, [ref]$errors)
+            if ($errors) { $errors | ForEach-Object { Write-Host $_ }; exit 1 }
+          '

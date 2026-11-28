@@ -33,7 +33,7 @@ jobs:
           esac
           gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 \
             || gh release create "$GITHUB_REF_NAME" --generate-notes "$@"
-          gh release upload "$GITHUB_REF_NAME" dist/watchools-worker-* dist/checksums.txt install.sh --clobber
+          gh release upload "$GITHUB_REF_NAME" dist/watchools-worker-* dist/checksums.txt install.sh install.ps1 --clobber
 
   image:
     needs: release
