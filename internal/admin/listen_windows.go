@@ -34,14 +34,15 @@ func DefaultListenPath(string) string {
 	return pipeName
 }
 
-// DefaultPaths are the pipes a CLI tries, in order: flagPath when set, then
-// the service's pipe.
+// DefaultPaths are the pipes a CLI tries: an explicit flagPath alone, so a
+// mistyped --admin fails rather than reaching the service, else the
+// service's pipe.
 func DefaultPaths(flagPath string) []string {
-	if flagPath == "" || flagPath == pipeName {
+	if flagPath == "" {
 		return []string{pipeName}
 	}
 
-	return []string{flagPath, pipeName}
+	return []string{flagPath}
 }
 
 // Listen creates the admin pipe at path. Its DACL grants SYSTEM, the

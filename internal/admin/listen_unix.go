@@ -31,20 +31,19 @@ func DefaultListenPath(stateDir string) string {
 	return filepath.Join(stateDir, SocketName)
 }
 
-// DefaultPaths are the sockets a CLI tries, in order: flagPath when set, the
-// Linux service's runtime and state directories, then the per-user state
-// directory.
+// DefaultPaths are the sockets a CLI tries, in order. An explicit flagPath is
+// the only one, so a mistyped --admin fails rather than reaching the installed
+// worker; without it, the Linux service's runtime and state directories, then
+// the per-user state directory.
 func DefaultPaths(flagPath string) []string {
-	var paths []string
 	if flagPath != "" {
-		paths = append(paths, flagPath)
+		return []string{flagPath}
 	}
 
-	paths = append(
-		paths,
+	paths := []string{
 		filepath.Join("/run/watchools-worker", SocketName),
 		filepath.Join("/var/lib/watchools-worker", SocketName),
-	)
+	}
 
 	if home, err := os.UserHomeDir(); err == nil {
 		paths = append(paths, filepath.Join(home, ".watchools-worker", SocketName))

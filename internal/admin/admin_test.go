@@ -357,7 +357,7 @@ func TestDefaultListenPathPrefersTheRuntimeDirectory(t *testing.T) {
 	}
 }
 
-func TestDefaultPathsPutTheFlagFirst(t *testing.T) {
+func TestDefaultPathsUseOnlyAnExplicitFlag(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("the pipe name is fixed on Windows")
 	}
@@ -367,18 +367,18 @@ func TestDefaultPathsPutTheFlagFirst(t *testing.T) {
 		t.Skip("no home directory")
 	}
 
+	// A mistyped --admin must fail rather than reach the installed worker.
+	if got := DefaultPaths("/tmp/custom.sock"); !slices.Equal(got, []string{"/tmp/custom.sock"}) {
+		t.Fatalf("DefaultPaths with a flag = %q, want only the flag", got)
+	}
+
 	want := []string{
-		"/tmp/custom.sock",
 		"/run/watchools-worker/admin.sock",
 		"/var/lib/watchools-worker/admin.sock",
 		filepath.Join(home, ".watchools-worker", "admin.sock"),
 	}
 
-	if got := DefaultPaths("/tmp/custom.sock"); !slices.Equal(got, want) {
-		t.Fatalf("DefaultPaths = %q, want %q", got, want)
-	}
-
-	if got := DefaultPaths(""); !slices.Equal(got, want[1:]) {
-		t.Fatalf("DefaultPaths without a flag = %q, want %q", got, want[1:])
+	if got := DefaultPaths(""); !slices.Equal(got, want) {
+		t.Fatalf("DefaultPaths without a flag = %q, want %q", got, want)
 	}
 }
