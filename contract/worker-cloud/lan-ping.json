@@ -1,0 +1,11 @@
+{
+  "endpoint": "GET http://192.168.1.20:8737/v1/ping",
+  "auth": "none",
+  "request": null,
+  "status": 200,
+  "response": {
+    "worker_id": "9d2f6c1e-4b7a-4c55-9e0d-2a8b3f71c6d4",
+    "protocol": 1,
+    "version": "0.1.0"
+  }
+}

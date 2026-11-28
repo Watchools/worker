@@ -1,0 +1,116 @@
+# Watchools Worker
+
+A small Go program that pairs with the Watchools cloud by device code, indexes the media folders the owner allows, and serves byte ranges of those files on the home network and, when remote access is on, from outside it. The cloud only sees the index and signs short-lived grants; video bytes travel from the worker to the app over the LAN or through a Cloudflare tunnel, never through the Watchools API. One static binary, no CGO. `ffprobe` is optional and used to read container, codecs and duration.
+
+## Device fit
+
+| Device | Target | How |
+| --- | --- | --- |
+| macOS (Apple silicon or Intel) | `darwin/arm64`, `darwin/amd64` | binary + launchd user agent via `install.sh` |
+| Linux, NAS or Docker host | `linux/amd64`, `linux/arm64` | binary + systemd service via `install.sh`, or the Docker image with `deploy/docker/compose.yaml` |
+| Raspberry Pi or router | `linux/arm64` or `linux/arm` (GOARM=7) | binary via `install.sh`; without systemd it prints how to run it by hand. `mips` is not built yet |
+| Windows | `windows/amd64` | binary only, no service wrapper yet |
+
+## Install
+
+Every default points at production (`https://api.watchools.com/api/v1`); the options below are optional.
+
+### macOS and Linux
+
+```sh
+curl -fsSL https://watchools.com/worker/install.sh | sh
+```
+
+The script downloads the release binary for this machine, checks it against the release's `checksums.txt` and installs it as a service. Running it again upgrades in place. The default media folder is `~/Movies` on macOS and `/srv/media` on Linux. Options go after `sh -s --`:
+
+```sh
+curl -fsSL https://watchools.com/worker/install.sh | sh -s -- --root /mnt/movies --root /mnt/tvshows
+curl -fsSL https://watchools.com/worker/install.sh | sh -s -- --cloud http://<backend-host>:<port>/api/v1
+curl -fsSL https://watchools.com/worker/install.sh | sh -s -- --uninstall    # keeps the state; add --purge to delete it
+```
+
+`--root` is repeatable, `--cloud` points the worker at another API, `--version <tag>` pins a release, `--dry-run` prints every step and changes nothing. `sh install.sh --help` lists them all.
+
+On macOS it is a launchd user agent (runs at login and restarts on exit, no sudo): the binary goes to `~/.watchools-worker/bin`, the log to `~/Library/Logs/watchools-worker.log`. The agent's `PATH` includes `/opt/homebrew/bin` so `ffprobe` and `cloudflared` are found; the installer warns when either is missing.
+
+On Linux it is a systemd service and needs root (it uses sudo when not run as root). It creates the `watchools-worker` system user, writes `/etc/watchools-worker.env` (`WATCHOOLS_CLOUD` and the `:` separated `WATCHOOLS_WORKER_ROOTS`), adds a `ReadOnlyPaths` drop-in for the roots and starts the unit. Logs: `journalctl -u watchools-worker`. Without systemd (a Raspberry Pi on a minimal image, a router) the installer prints how to run the binary by hand.
+
+### Docker
+
+```sh
+docker run -d --name watchools-worker --restart unless-stopped --network host \
+  -v watchools-worker:/var/lib/watchools-worker \
+  -v /path/to/media:/media:ro \
+  ghcr.io/watchools/worker
+```
+
+The image is multi-arch (`linux/amd64`, `linux/arm64`); on 32-bit ARM use the one-liner above. Host networking lets the worker report the host's LAN addresses to the app. Or with Compose, from a checkout of this repository:
+
+```sh
+docker compose -f deploy/docker/compose.yaml up -d    # serves ./media next to the compose file
+```
+
+Put overrides in `deploy/docker/.env`: `MEDIA_DIR` (host folder mounted read-only at `/media`), `WATCHOOLS_WORKER_ROOTS` (container paths, `:` separated, default `/media`) and `WATCHOOLS_CLOUD`. The container runs as a non-root user; media must be world-readable.
+
+### Windows
+
+Download `watchools-worker-windows-amd64.exe` from the [latest release](https://github.com/Watchools/worker/releases/latest) and run it in PowerShell:
+
+```powershell
+.\watchools-worker-windows-amd64.exe run --root D:\Media
+```
+
+There is no service wrapper yet: the worker runs while the window is open.
+
+## Pairing
+
+1. Install and start the worker, then open its status page: `http://localhost:8737/`, or `http://<this machine>:8737/` from another device on the same network.
+2. The page shows the `Pair code: XXXX-XXXX` while the worker waits for approval, to a request from the worker's own network only. The same line is in its log (macOS log file, `docker logs watchools-worker`, or `journalctl`).
+3. In the Watchools app, choose Add source > Watchools Server, then tap the worker found on your network or type the code.
+4. Pick the folders to index on the worker's page. The worker refuses folder paths outside its roots (`--root`, or `WATCHOOLS_WORKER_ROOTS` when no flag is given).
+
+`watchools-worker pair --cloud <url>` runs only the pairing step.
+
+## Remote access
+
+The app tries the worker's LAN addresses first (3 s each) and then its remote https address (8 s), so the worker is reachable away from home when it reports a `remote` endpoint. The worker reports one only while it is reachable. There are three modes, picked in this order on every poll:
+
+1. **Cloud-managed (default).** The worker reports the port it listens on. The cloud gives it its own Cloudflare tunnel and a `w-<id>.watchools.com` name and hands the connector token back on a poll. The worker runs `cloudflared` for it (http2 transport, token in the `TUNNEL_TOKEN` environment variable only) and reports `https://w-<id>.watchools.com` once cloudflared has a connection to the edge. Nothing to configure beyond having `cloudflared` on `PATH`, or naming it with `--cloudflared <bin>` (`WATCHOOLS_WORKER_CLOUDFLARED`). Without the binary the worker logs it once and serves the LAN only. Unpairing removes the tunnel and the name.
+2. **Your own tunnel.** Set `WATCHOOLS_WORKER_TUNNEL_TOKEN` (an environment variable only, there is no flag so the token never sits in argv) together with `--remote-url https://<your hostname>` (`WATCHOOLS_WORKER_REMOTE_URL`). The worker runs `cloudflared` with your token and reports that URL while the connector is ready. The token alone is refused: the worker has to know the tunnel's public hostname.
+3. **Your own reverse proxy.** Set `--remote-url https://<host>[:port]` alone. The worker reports that URL always and runs nothing; the proxy has to forward to the worker's port. The URL must be https with no path. The proxy must pass the public `Host` header through unchanged (nginx: `proxy_set_header Host $host;`): the worker builds an https session URL only for a request whose `Host` is the remote host, and answers anything else with an http URL the app refuses.
+
+A tunnel (modes 1 and 2) reaches the worker at `http://localhost:<port>`, so the worker has to listen on a wildcard address (the default `:8737`, or `0.0.0.0:<port>`) or on loopback. With `--listen` bound to one LAN address, cloudflared cannot connect and every remote request fails.
+
+Every stream and subtitle byte still needs a grant from the cloud, whichever path it travels.
+
+## Rescans
+
+The worker rescans every folder `--rescan-interval` (`WATCHOOLS_WORKER_RESCAN_INTERVAL`) after the last timed rescan ended, a Go duration such as `30m` or `2h`; the default is 30 minutes and `0` turns it off. The rescan runs beside the poll loop, so a slow walk of a network share does not make the worker read offline, and it never overlaps a scan the app asked for. A rescan probes only files whose size or mtime changed, and probes again a file whose earlier probe failed. A timed rescan uploads a folder only when its files (path, size, mtime) changed since the last upload; new or removed subtitles are served at once without one. A timed rescan that finds no file in a folder where the last scan found files keeps the index and uploads nothing, because an unmounted share looks empty; a `scan` request from the app always uploads and trusts the disk.
+
+## Subtitles
+
+A subtitle file beside a video (`.srt`, `.ass`, `.ssa`, `.vtt`) is served with it when its name is the video's name without the extension, then `.<ext>` or `.<tokens>.<ext>`: `Movie.srt`, `Movie.en.srt`, `Movie.tr.forced.srt`. Dot separated tokens are read as follows: `forced` or `foreign`, `default` and `sdh` or `cc` are flags; the first 2 or 3 letter token is the language; `hi` is Hindi when no other token is a language (`Movie.hi.srt`) and the hearing impaired flag otherwise (`Movie.en.hi.srt`); anything else is the track title, which falls back to the extension in upper case (`SRT`). When two videos could own a file the longer name wins. The subtitle names and paths stay on the worker; the cloud never sees them. Files are sent as UTF-8 (UTF-16 by byte order mark, else Windows-1254, is converted), and each is served only inside the playback session of its video.
+
+## Security notes
+
+- LAN traffic is plain http for now. Use it on a trusted home network only. Remote traffic is https to Cloudflare's edge and then through the tunnel to the worker.
+- `--root` is an allowlist: the cloud can only ask for folders inside it, and the worker opens only paths from its own scan.
+- The worker never holds a user token. It keeps a worker token and the cloud's public keys, and verifies Ed25519-signed grants offline.
+- Every response carries `Cache-Control: no-store`; session tokens and the tunnel token never appear in logs.
+
+## Building from source
+
+```sh
+make test    # go vet + go test
+make cross   # dist/watchools-worker-<os>-<arch>, version from git describe
+```
+
+`scripts/cross-build.sh darwin/arm64` builds a single target; every binary lands in `dist/` (gitignored). `sh install.sh --binary dist/watchools-worker-darwin-arm64` installs a local build.
+
+## Releasing
+
+Push a `vX.Y.Z` tag. The release workflow runs the tests, builds every binary and `checksums.txt`, attaches them to a GitHub Release and pushes the multi-arch image to `ghcr.io/watchools/worker`.
+
+## Contract
+
+The wire format between worker and cloud is in [contract/worker-cloud/README.md](contract/worker-cloud/README.md).

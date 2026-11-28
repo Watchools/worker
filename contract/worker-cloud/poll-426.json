@@ -1,0 +1,19 @@
+{
+  "endpoint": "POST /api/v1/worker/poll (same body on POST /api/v1/worker/pair/start)",
+  "auth": "worker token (Authorization: Bearer)",
+  "request": {
+    "protocol": 0,
+    "version": "0.0.1",
+    "endpoints": [
+      {
+        "transport": "lan",
+        "url": "http://192.168.1.20:8737"
+      }
+    ]
+  },
+  "status": 426,
+  "response": {
+    "error": "protocol_too_old",
+    "required_protocol": 1
+  }
+}

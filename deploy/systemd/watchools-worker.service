@@ -1,0 +1,25 @@
+[Unit]
+Description=Watchools Worker
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=watchools-worker
+Group=watchools-worker
+# WATCHOOLS_CLOUD and WATCHOOLS_WORKER_ROOTS (":" separated) come from this file,
+# written by install.sh; the worker reads both itself.
+EnvironmentFile=/etc/watchools-worker.env
+StateDirectory=watchools-worker
+ExecStart=/usr/local/bin/watchools-worker run --state /var/lib/watchools-worker
+Restart=on-failure
+RestartSec=5
+
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=true
+# ReadOnlyPaths for the media roots is in watchools-worker.service.d/roots.conf.
+
+[Install]
+WantedBy=multi-user.target

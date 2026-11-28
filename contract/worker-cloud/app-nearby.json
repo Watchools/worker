@@ -1,0 +1,24 @@
+{
+  "endpoint": "GET /api/v1/workers/nearby",
+  "auth": "sanctum app token, non-guest",
+  "request": null,
+  "status": 200,
+  "response": {
+    "data": [
+      {
+        "id": "01JDXK4M7PWDXK4M7PWDXK4M7P",
+        "name": "Living room Mac",
+        "platform": {
+          "os": "darwin",
+          "arch": "arm64"
+        },
+        "version": "0.1.0",
+        "lan": [
+          "http://192.168.1.20:8737"
+        ],
+        "started_at": "2026-11-28T12:00:00Z",
+        "expires_at": "2026-11-28T12:15:00Z"
+      }
+    ]
+  }
+}

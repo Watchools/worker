@@ -1,0 +1,7 @@
+{
+  "description": "Cross-language grant vector: signed by PHP sodium_crypto_sign_detached over the ASCII payload segment, verified by the Go worker. The secret key was discarded.",
+  "pub": "ClvSeFmtWeYJdX-TcQsrN1iAdbZc1Zk3dmxMFbaiweo",
+  "kid": "0d308d6a2ab55e93",
+  "payload_json": "{\"v\":1,\"kid\":\"0d308d6a2ab55e93\",\"wid\":\"9d2f6c1e-4b7a-4c55-9e0d-2a8b3f71c6d4\",\"folder\":\"0c7e3b52-1a9d-4f60-8b2e-5d4c9a1f7e38\",\"item\":1042,\"path_hash\":\"dd07965669020c50dd54ac01fe05e3ec7db40b2f506efa69ac46039cef72bb84\",\"rev\":1,\"kind\":\"file\",\"iat\":1795900000,\"exp\":1795900060,\"jti\":\"6f1c2f0e-8a52-4d3b-9a77-3c5e1b2d4f10\"}",
+  "grant": "eyJ2IjoxLCJraWQiOiIwZDMwOGQ2YTJhYjU1ZTkzIiwid2lkIjoiOWQyZjZjMWUtNGI3YS00YzU1LTllMGQtMmE4YjNmNzFjNmQ0IiwiZm9sZGVyIjoiMGM3ZTNiNTItMWE5ZC00ZjYwLThiMmUtNWQ0YzlhMWY3ZTM4IiwiaXRlbSI6MTA0MiwicGF0aF9oYXNoIjoiZGQwNzk2NTY2OTAyMGM1MGRkNTRhYzAxZmUwNWUzZWM3ZGI0MGIyZjUwNmVmYTY5YWM0NjAzOWNlZjcyYmI4NCIsInJldiI6MSwia2luZCI6ImZpbGUiLCJpYXQiOjE3OTU5MDAwMDAsImV4cCI6MTc5NTkwMDA2MCwianRpIjoiNmYxYzJmMGUtOGE1Mi00ZDNiLTlhNzctM2M1ZTFiMmQ0ZjEwIn0.74oNRRsonVoFNS_JXFGnfkCc79XJ8zLlByewIuhFV062uAZPNDlpPc0l2XECululabXE8obCQCI4i-boPZ-1AA"
+}

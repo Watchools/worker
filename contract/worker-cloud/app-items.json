@@ -1,0 +1,37 @@
+{
+  "endpoint": "GET /api/v1/workers/9d2f6c1e-4b7a-4c55-9e0d-2a8b3f71c6d4/items?after=1041&limit=200",
+  "auth": "sanctum app token, non-guest",
+  "request": null,
+  "status": 200,
+  "response": {
+    "data": [
+      {
+        "id": 1042,
+        "folder_id": "0c7e3b52-1a9d-4f60-8b2e-5d4c9a1f7e38",
+        "rel_path": "Movies/Heat (1995)/Heat.1995.mkv",
+        "title": "Heat.1995",
+        "size": 8421376000,
+        "duration": 10200.5,
+        "revision": 1,
+        "container": "matroska",
+        "video_codec": "hevc",
+        "width": 1920,
+        "height": 800
+      },
+      {
+        "id": 1043,
+        "folder_id": "0c7e3b52-1a9d-4f60-8b2e-5d4c9a1f7e38",
+        "rel_path": "Movies/Arrival (2016)/Arrival.2016.mp4",
+        "title": "Arrival.2016",
+        "size": 3150000000,
+        "duration": null,
+        "revision": 2,
+        "container": null,
+        "video_codec": null,
+        "width": null,
+        "height": null
+      }
+    ],
+    "next_after": 1043
+  }
+}

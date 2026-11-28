@@ -1,0 +1,10 @@
+{
+  "endpoint": "POST /api/v1/worker/commands/7c301e92-5d4f-4bb0-88e3-2f9d401b6c53/ack",
+  "auth": "worker token (Authorization: Bearer)",
+  "request": {
+    "status": "failed",
+    "detail": "path /etc is outside every configured root"
+  },
+  "status": 204,
+  "response": null
+}

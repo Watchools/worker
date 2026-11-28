@@ -1,0 +1,18 @@
+{
+  "endpoint": "PUT /api/v1/worker/tree",
+  "auth": "worker token (Authorization: Bearer)",
+  "request": {
+    "roots": [
+      {
+        "path": "/Volumes/Media",
+        "dirs": [
+          "Movies",
+          "Movies/Action",
+          "Shows"
+        ]
+      }
+    ]
+  },
+  "status": 204,
+  "response": null
+}

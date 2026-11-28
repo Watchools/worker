@@ -1,0 +1,56 @@
+{
+  "endpoint": "POST /api/v1/worker/poll",
+  "auth": "worker token (Authorization: Bearer)",
+  "request": {
+    "protocol": 1,
+    "version": "0.1.0",
+    "endpoints": [
+      {
+        "transport": "lan",
+        "url": "http://192.168.1.20:8737"
+      }
+    ],
+    "capability": null,
+    "listen_port": 8737
+  },
+  "status": 200,
+  "response": {
+    "commands": [
+      {
+        "id": "5a1e9c70-3b2d-4f8e-a6c1-0d7b2e9f4a31",
+        "type": "set_folders",
+        "payload": {
+          "folders": [
+            {
+              "id": "0c7e3b52-1a9d-4f60-8b2e-5d4c9a1f7e38",
+              "path": "/Volumes/Media/Movies"
+            }
+          ]
+        }
+      },
+      {
+        "id": "6b2f0d81-4c3e-4a9f-b7d2-1e8c3f0a5b42",
+        "type": "scan",
+        "payload": {
+          "folder_id": "0c7e3b52-1a9d-4f60-8b2e-5d4c9a1f7e38"
+        }
+      },
+      {
+        "id": "7c301e92-5d4f-4bb0-88e3-2f9d401b6c53",
+        "type": "revoke",
+        "payload": {
+          "jti": "6f1c2f0e-8a52-4d3b-9a77-3c5e1b2d4f10"
+        }
+      }
+    ],
+    "cloud_keys": [
+      {
+        "kid": "e1b1a5f9e8f9e14f",
+        "pub": "DcPTJIRklYtV6-s4rMKRYdgG1kwGE1H6UvflVZg4n3E"
+      }
+    ],
+    "server_time": 1795900010,
+    "poll_after": 10,
+    "remote_access": true
+  }
+}

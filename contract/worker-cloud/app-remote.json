@@ -1,0 +1,40 @@
+{
+  "endpoint": "PUT /api/v1/workers/{worker}/remote",
+  "auth": "sanctum app token, non-guest",
+  "request": {
+    "enabled": false
+  },
+  "status": 200,
+  "response": {
+    "data": {
+      "id": "9d2f6c1e-4b7a-4c55-9e0d-2a8b3f71c6d4",
+      "name": "Living room Mac",
+      "platform": {
+        "os": "darwin",
+        "arch": "arm64"
+      },
+      "version": "0.1.0",
+      "protocol": 1,
+      "last_seen_at": "2026-11-28T10:26:40Z",
+      "endpoints": [
+        {
+          "transport": "lan",
+          "url": "http://192.168.1.20:8737"
+        }
+      ],
+      "capability": null,
+      "online": true,
+      "scanning": false,
+      "item_count": 12,
+      "remote_access": false,
+      "folders": [
+        {
+          "id": "0c7e3b52-1a9d-4f60-8b2e-5d4c9a1f7e38",
+          "path": "/Volumes/Media/Movies",
+          "last_scan_at": "2026-11-28T10:20:00Z",
+          "item_count": 12
+        }
+      ]
+    }
+  }
+}

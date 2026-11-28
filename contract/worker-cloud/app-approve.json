@@ -1,0 +1,25 @@
+{
+  "endpoint": "POST /api/v1/workers/approve",
+  "auth": "sanctum app token, non-guest",
+  "request": {
+    "user_code": "wdjb-mjht",
+    "nearby_id": "01JDXK4M7PWDXK4M7PWDXK4M7P"
+  },
+  "status": 201,
+  "response": {
+    "data": {
+      "id": "9d2f6c1e-4b7a-4c55-9e0d-2a8b3f71c6d4",
+      "name": "Living room Mac",
+      "platform": {
+        "os": "darwin",
+        "arch": "arm64"
+      },
+      "version": "0.1.0",
+      "protocol": 1,
+      "last_seen_at": null,
+      "endpoints": [],
+      "capability": null,
+      "folders": []
+    }
+  }
+}

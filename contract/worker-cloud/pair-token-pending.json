@@ -1,0 +1,12 @@
+{
+  "endpoint": "POST /api/v1/worker/pair/token",
+  "auth": "none",
+  "request": {
+    "device_code": "JjpNvkFIj7hyFLADIznbufDI2hTBbfzxMIS_PCVS7KU"
+  },
+  "status": 400,
+  "response": {
+    "error": "authorization_pending",
+    "interval": 5
+  }
+}

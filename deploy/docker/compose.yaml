@@ -1,0 +1,30 @@
+# docker compose -f deploy/docker/compose.yaml up -d
+# Defaults serve ./media (next to this file) on production; override any of
+# these in deploy/docker/.env:
+#   WATCHOOLS_CLOUD=http://<backend-host>:<port>/api/v1
+#   MEDIA_DIR=/path/to/media
+#   WATCHOOLS_WORKER_ROOTS=/media/movies:/media/tvshows   (container paths, ":" separated)
+services:
+  watchools-worker:
+    image: ghcr.io/watchools/worker:latest
+    container_name: watchools-worker
+    # Host networking: the worker reports the host's LAN addresses to the app.
+    network_mode: host
+    restart: unless-stopped
+    environment:
+      WATCHOOLS_CLOUD: ${WATCHOOLS_CLOUD:-https://api.watchools.com/api/v1}
+      WATCHOOLS_WORKER_ROOTS: ${WATCHOOLS_WORKER_ROOTS:-/media}
+      # Remote access needs nothing more once the cloud provisions a tunnel.
+      # Without one, either run your own Cloudflare Tunnel (token plus its public
+      # hostname) or name your own https reverse proxy (URL alone):
+      # WATCHOOLS_WORKER_TUNNEL_TOKEN: ${WATCHOOLS_WORKER_TUNNEL_TOKEN}
+      # WATCHOOLS_WORKER_REMOTE_URL: https://media.example.com
+    volumes:
+      - state:/var/lib/watchools-worker
+      - ${MEDIA_DIR:-./media}:/media:ro
+    # QuickSync for a later transcode step:
+    # devices:
+    #   - /dev/dri:/dev/dri
+
+volumes:
+  state:

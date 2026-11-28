@@ -1,0 +1,44 @@
+{
+  "endpoint": "POST /api/v1/worker/index",
+  "auth": "worker token (Authorization: Bearer)",
+  "request": {
+    "folder_id": "0c7e3b52-1a9d-4f60-8b2e-5d4c9a1f7e38",
+    "scan_id": "3b8f6a0c-2d41-4e5a-8c11-7a9d0e5f6b23",
+    "items": [
+      {
+        "path_hash": "55260551139f8352095ae0d5de906ad0258ff85290a9a87a93c04a46ad3873be",
+        "rel_path": "Movies/Heat (1995)/Heat.1995.mkv",
+        "size": 8421376000,
+        "mtime": 1790000000,
+        "duration": 10200.5,
+        "container": "matroska",
+        "video_codec": "hevc",
+        "audio_codecs": ["eac3", "aac"],
+        "width": 1920,
+        "height": 800
+      },
+      {
+        "path_hash": "415b44baf03a696b32fa7c9651039dc54098cd33bae779ea4a0ff647b03cb8d9",
+        "rel_path": "Movies/Arrival (2016)/Arrival.2016.mp4",
+        "size": 3150000000,
+        "mtime": 1789000000
+      }
+    ],
+    "done": true
+  },
+  "status": 200,
+  "response": {
+    "items": [
+      {
+        "path_hash": "55260551139f8352095ae0d5de906ad0258ff85290a9a87a93c04a46ad3873be",
+        "id": 1042,
+        "revision": 1
+      },
+      {
+        "path_hash": "415b44baf03a696b32fa7c9651039dc54098cd33bae779ea4a0ff647b03cb8d9",
+        "id": 1043,
+        "revision": 2
+      }
+    ]
+  }
+}

@@ -1,0 +1,23 @@
+{
+  "endpoint": "POST /api/v1/worker/pair/start",
+  "auth": "none",
+  "request": {
+    "protocol": 1,
+    "name": "Living room Mac",
+    "platform": {
+      "os": "darwin",
+      "arch": "arm64"
+    },
+    "version": "0.1.0",
+    "lan": [
+      "http://192.168.1.20:8737"
+    ]
+  },
+  "status": 200,
+  "response": {
+    "device_code": "JjpNvkFIj7hyFLADIznbufDI2hTBbfzxMIS_PCVS7KU",
+    "user_code": "WDXK-4M7P",
+    "expires_in": 900,
+    "interval": 5
+  }
+}
