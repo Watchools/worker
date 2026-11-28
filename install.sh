@@ -26,9 +26,11 @@ usage: sh install.sh [options]
 Installs the Watchools Worker as a launchd agent (macOS) or a systemd service
 (Linux). Running it again upgrades in place.
 
-  --cloud <url>     Watchools API (default ${default_cloud}, env WATCHOOLS_CLOUD)
-  --root <dir>      media folder the worker may index, repeatable
-                    (default ~/Movies on macOS, /srv/media on Linux)
+  --cloud <url>     Watchools API (default ${default_cloud}, env WATCHOOLS_CLOUD;
+                    an upgrade keeps the installed one)
+  --root <dir>      media folder the worker may index, repeatable (an upgrade
+                    keeps the installed ones; default ~/Movies on macOS,
+                    /srv/media on Linux)
   --version <tag>   release to install (default latest)
   --binary <path>   install this file instead of downloading a release
   --dry-run         print every step and change nothing
@@ -95,7 +97,8 @@ put_file() {
 }
 
 parse_args() {
-  cloud="${WATCHOOLS_CLOUD:-$default_cloud}"
+  # Empty until settled: a flag or the env, then the installed value, then the default.
+  cloud="${WATCHOOLS_CLOUD:-}"
   raw_roots=""
   version="latest"
   binary=""
@@ -162,11 +165,6 @@ parse_args() {
     esac
   done
 
-  case "$cloud" in
-    http://* | https://*) ;;
-    *) die "--cloud must be an http(s) URL: $cloud" ;;
-  esac
-
   case "$version" in
     *[!A-Za-z0-9._-]*) die "not a release tag: $version" ;;
   esac
@@ -217,14 +215,125 @@ set_paths() {
     log_file="${HOME}/Library/Logs/watchools-worker.log"
     plist="${HOME}/Library/LaunchAgents/${label}.plist"
     domain="gui/$(id -u)"
+    # For tests only: the plist the installed settings are read back from, never the one written.
+    installed_plist="${WATCHOOLS_INSTALL_PLIST:-$plist}"
     return 0
   fi
 
   state_dir="/var/lib/watchools-worker"
   bin_path="/usr/local/bin/watchools-worker"
   env_file="/etc/watchools-worker.env"
+  # For tests only: the env file the installed settings are read back from, never the one written.
+  installed_env_file="${WATCHOOLS_INSTALL_ENV_FILE:-$env_file}"
   unit_path="/etc/systemd/system/${service}.service"
   dropin_dir="/etc/systemd/system/${service}.service.d"
+}
+
+# A launchd user agent lives in the login session: without one, bootstrap fails
+# after the old agent is already gone, so stop before anything changes.
+require_gui_session() {
+  if launchctl print "$domain" >/dev/null 2>&1; then
+    return 0
+  fi
+
+  rg_message="no GUI login session for $(id -un): the worker is a launchd user agent and runs only while you are"
+  rg_message="${rg_message} logged in. Log in on the Mac's screen first (or turn on automatic login for a headless Mac),"
+  rg_message="${rg_message} then run this again"
+
+  if [ "$dry_run" -eq 1 ]; then
+    warn "$rg_message"
+    return 0
+  fi
+
+  die "$rg_message"
+}
+
+# ks_cloud and ks_roots from the installed agent's ProgramArguments: the value after each --cloud and --root.
+read_darwin_settings() {
+  [ -f "$installed_plist" ] || return 0
+
+  rp_index=0
+  rp_flag=""
+
+  while rp_arg="$(/usr/libexec/PlistBuddy -c "Print :ProgramArguments:${rp_index}" "$installed_plist" 2>/dev/null)"; do
+    case "$rp_flag" in
+      --cloud) ks_cloud="$rp_arg" ;;
+      --root) ks_roots="${ks_roots}${rp_arg}${nl}" ;;
+    esac
+
+    # A flag's value is never read as a flag itself.
+    case "$rp_flag" in
+      --cloud | --root) rp_flag="" ;;
+      *) rp_flag="$rp_arg" ;;
+    esac
+
+    rp_index=$((rp_index + 1))
+  done
+}
+
+unquote() {
+  case "$1" in
+    \"*\") uq_value="${1#\"}" && printf '%s\n' "${uq_value%\"}" ;;
+    \'*\') uq_value="${1#\'}" && printf '%s\n' "${uq_value%\'}" ;;
+    *) printf '%s\n' "$1" ;;
+  esac
+}
+
+# ks_cloud and ks_roots from the installed env file; env_text keeps the whole
+# file so the lines this script does not own survive the rewrite.
+read_linux_settings() {
+  [ -e "$installed_env_file" ] || return 0
+
+  if [ -r "$installed_env_file" ]; then
+    env_text="$(cat "$installed_env_file")"
+  else
+    env_text="$($sudo cat "$installed_env_file")" || die "cannot read ${installed_env_file}"
+  fi
+
+  while IFS= read -r re_line; do
+    case "$re_line" in
+      WATCHOOLS_CLOUD=*)
+        ks_cloud="$(unquote "${re_line#WATCHOOLS_CLOUD=}")"
+        ;;
+      WATCHOOLS_WORKER_ROOTS=*)
+        re_joined="$(unquote "${re_line#WATCHOOLS_WORKER_ROOTS=}")"
+        ks_roots="$(printf '%s\n' "$re_joined" | tr ':' '\n')${nl}"
+        ;;
+    esac
+  done <<EOF
+$env_text
+EOF
+}
+
+# An upgrade keeps the cloud and roots the installed service runs with unless
+# this run names them; a fresh install takes the defaults.
+settle_settings() {
+  ks_cloud=""
+  ks_roots=""
+  "read_${os}_settings"
+
+  if [ -z "$cloud" ] && [ -n "$ks_cloud" ]; then
+    cloud="$ks_cloud"
+    say "Keeping the installed cloud: ${cloud}"
+  fi
+
+  if [ -z "$raw_roots" ] && [ -n "$ks_roots" ]; then
+    raw_roots="$ks_roots"
+
+    while IFS= read -r ss_dir; do
+      [ -n "$ss_dir" ] || continue
+      say "Keeping the installed root: ${ss_dir}"
+    done <<EOF
+$raw_roots
+EOF
+  fi
+
+  cloud="${cloud:-$default_cloud}"
+
+  case "$cloud" in
+    http://* | https://*) ;;
+    *) die "--cloud must be an http(s) URL: $cloud" ;;
+  esac
 }
 
 # The system service needs root; sudo stands in when this shell is not root.
@@ -422,9 +531,14 @@ EOF
 EOF
 }
 
+# The two keys this script owns, then every other line of the installed file
+# (a WATCHOOLS_WORKER_TUNNEL_TOKEN, say) as it was.
 render_env() {
   printf 'WATCHOOLS_CLOUD=%s\n' "$cloud"
   printf 'WATCHOOLS_WORKER_ROOTS="%s"\n' "$joined"
+
+  [ -n "$env_text" ] || return 0
+  printf '%s\n' "$env_text" | grep -v -e '^WATCHOOLS_CLOUD=' -e '^WATCHOOLS_WORKER_ROOTS=' || true
 }
 
 render_unit() {
@@ -539,6 +653,35 @@ install_darwin() {
   report "Installed ${label}; log: ${log_file}"
 }
 
+# The service account indexes nothing it cannot list; a dry run has no account to ask.
+warn_unreadable_roots() {
+  [ "$dry_run" -eq 0 ] || return 0
+
+  while IFS= read -r wu_dir; do
+    if [ -z "$wu_dir" ] || [ ! -d "$wu_dir" ] || service_can_read "$wu_dir"; then
+      continue
+    fi
+
+    warn "${service} cannot read ${wu_dir}: chmod o+rx it (and its parents), or give it a group ${service} is in"
+  done <<EOF
+$roots
+EOF
+}
+
+service_can_read() {
+  as_service test -r "$1" && as_service test -x "$1"
+}
+
+# Run a check as the service account. Root without sudo has runuser; with
+# neither there is no way to ask, so the check passes.
+as_service() {
+  if command -v sudo >/dev/null 2>&1; then
+    sudo -u "$service" "$@"
+  elif command -v runuser >/dev/null 2>&1; then
+    runuser -u "$service" -- "$@"
+  fi
+}
+
 install_linux() {
   warn_missing_tool ffprobe "files are indexed without codec details" "apt install ffmpeg"
   warn_missing_tool cloudflared "the worker serves the LAN only" "see developers.cloudflare.com"
@@ -559,13 +702,19 @@ install_linux() {
 
   # 2. Service account, then the binary replaced atomically.
   if ! id -u "$service" >/dev/null 2>&1; then
-    as_root useradd --system --no-create-home --shell /usr/sbin/nologin "$service"
+    as_root useradd --system --user-group --no-create-home --shell /usr/sbin/nologin "$service"
+  elif ! getent group "$service" >/dev/null 2>&1; then
+    # An account made without its own group: the unit's Group= needs one.
+    as_root groupadd --system "$service"
+    as_root usermod -g "$service" "$service"
   fi
+  warn_unreadable_roots
   as_root install -m 0755 "$source_binary" "${bin_path}.new"
   as_root mv -f "${bin_path}.new" "$bin_path"
 
   # 3. Configuration: the env file carries cloud and roots, the drop-in keeps site paths out of the unit.
-  render_env | put_file "$env_file" 0644 root
+  # 0600: the file may also hold the owner's own tunnel token; systemd reads it as root.
+  render_env | put_file "$env_file" 0600 root
   render_unit | put_file "$unit_path" 0644 root
   as_root mkdir -p "$dropin_dir"
   render_dropin | put_file "${dropin_dir}/roots.conf" 0644 root
@@ -689,6 +838,7 @@ cleanup() {
 
 main() {
   tmp_dir=""
+  env_text=""
   parse_args "$@"
   detect_platform
   set_paths
@@ -708,6 +858,10 @@ main() {
   fi
 
   # 1. Settle every input before anything changes.
+  if [ "$os" = darwin ]; then
+    require_gui_session
+  fi
+  settle_settings
   resolve_roots
   print_summary
   confirm "Install it?"

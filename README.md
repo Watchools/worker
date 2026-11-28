@@ -21,7 +21,7 @@ Every default points at production (`https://api.watchools.com/api/v1`); the opt
 curl -fsSL https://watchools.com/worker/install.sh | sh
 ```
 
-The script downloads the release binary for this machine, checks it against the release's `checksums.txt` and installs it as a service. Running it again upgrades in place. The default media folder is `~/Movies` on macOS and `/srv/media` on Linux. Options go after `sh -s --`:
+The script downloads the release binary for this machine, checks it against the release's `checksums.txt` and installs it as a service. Running it again upgrades in place and keeps the installed cloud and roots unless `--cloud` or `--root` is given. The default media folder is `~/Movies` on macOS and `/srv/media` on Linux. Options go after `sh -s --`:
 
 ```sh
 curl -fsSL https://watchools.com/worker/install.sh | sh -s -- --root /mnt/movies --root /mnt/tvshows
@@ -31,9 +31,9 @@ curl -fsSL https://watchools.com/worker/install.sh | sh -s -- --uninstall    # k
 
 `--root` is repeatable, `--cloud` points the worker at another API, `--version <tag>` pins a release, `--dry-run` prints every step and changes nothing. `sh install.sh --help` lists them all.
 
-On macOS it is a launchd user agent (runs at login and restarts on exit, no sudo): the binary goes to `~/.watchools-worker/bin`, the log to `~/Library/Logs/watchools-worker.log`. The agent's `PATH` includes `/opt/homebrew/bin` so `ffprobe` and `cloudflared` are found; the installer warns when either is missing.
+On macOS it is a launchd user agent (runs at login and restarts on exit, no sudo): the binary goes to `~/.watchools-worker/bin`, the log to `~/Library/Logs/watchools-worker.log`. The agent's `PATH` includes `/opt/homebrew/bin` so `ffprobe` and `cloudflared` are found; the installer warns when either is missing. A user agent runs only while that user is logged in: on a headless Mac turn on automatic login, and run the installer from a logged-in session (it refuses over SSH with nobody logged in on the screen).
 
-On Linux it is a systemd service and needs root (it uses sudo when not run as root). It creates the `watchools-worker` system user, writes `/etc/watchools-worker.env` (`WATCHOOLS_CLOUD` and the `:` separated `WATCHOOLS_WORKER_ROOTS`), adds a `ReadOnlyPaths` drop-in for the roots and starts the unit. Logs: `journalctl -u watchools-worker`. Without systemd (a Raspberry Pi on a minimal image, a router) the installer prints how to run the binary by hand.
+On Linux it is a systemd service and needs root (it uses sudo when not run as root). It creates the `watchools-worker` system user, writes `/etc/watchools-worker.env` (`WATCHOOLS_CLOUD` and the `:` separated `WATCHOOLS_WORKER_ROOTS`), adds a `ReadOnlyPaths` drop-in for the roots and starts the unit. Other lines you add to the env file (`WATCHOOLS_WORKER_TUNNEL_TOKEN`, say) survive an upgrade, and the installer warns when the service user cannot read a root. Logs: `journalctl -u watchools-worker`. Without systemd (a Raspberry Pi on a minimal image, a router) the installer prints how to run the binary by hand.
 
 ### Docker
 
@@ -44,7 +44,7 @@ docker run -d --name watchools-worker --restart unless-stopped --network host \
   ghcr.io/watchools/worker
 ```
 
-The image is multi-arch (`linux/amd64`, `linux/arm64`); on 32-bit ARM use the one-liner above. Host networking lets the worker report the host's LAN addresses to the app. Or with Compose, from a checkout of this repository:
+The image indexes `/media` (`WATCHOOLS_WORKER_ROOTS` defaults to it; pass `-e WATCHOOLS_WORKER_ROOTS=/media/movies:/media/tv` for other paths). It is multi-arch (`linux/amd64`, `linux/arm64`); on 32-bit ARM use the one-liner above. Host networking lets the worker report the host's LAN addresses to the app. Or with Compose, from a checkout of this repository:
 
 ```sh
 docker compose -f deploy/docker/compose.yaml up -d    # serves ./media next to the compose file
@@ -109,7 +109,7 @@ make cross   # dist/watchools-worker-<os>-<arch>, version from git describe
 
 ## Releasing
 
-Push a `vX.Y.Z` tag. The release workflow runs the tests, builds every binary and `checksums.txt`, attaches them to a GitHub Release and pushes the multi-arch image to `ghcr.io/watchools/worker`.
+Push a `vX.Y.Z` tag. The release workflow runs the tests, builds every binary and `checksums.txt`, attaches them and `install.sh` to a GitHub Release (a tag with a `-`, such as `v1.2.0-rc.1`, is a prerelease and never moves the image's `latest`) and pushes the multi-arch image to `ghcr.io/watchools/worker`.
 
 ## Contract
 

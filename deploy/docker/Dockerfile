@@ -38,6 +38,8 @@ COPY --from=build /out/watchools-worker /usr/local/bin/watchools-worker
 COPY --from=cloudflared /usr/local/bin/cloudflared /usr/local/bin/cloudflared
 
 USER watchools
+# The media mount point; WATCHOOLS_CLOUD stays unset so the binary's production default applies.
+ENV WATCHOOLS_WORKER_ROOTS=/media
 VOLUME /var/lib/watchools-worker
 EXPOSE 8737
 
