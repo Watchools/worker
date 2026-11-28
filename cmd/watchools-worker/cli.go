@@ -72,6 +72,10 @@ type cli struct {
 
 	// pairWait bounds how long pair waits for a code, polling every pairPoll.
 	pairWait, pairPoll time.Duration
+
+	// adminPath is the --admin socket a verb dials first; empty tries the
+	// installed worker's default sockets only.
+	adminPath string
 }
 
 // newCLI wires the verbs to this host.
@@ -157,6 +161,12 @@ func (c *cli) flags(name string) *flag.FlagSet {
 	flags.SetOutput(c.stderr)
 
 	return flags
+}
+
+// adminFlag adds --admin to a verb that talks to the running worker, for a
+// worker started with its own `run --admin`.
+func (c *cli) adminFlag(flags *flag.FlagSet) {
+	flags.StringVar(&c.adminPath, "admin", "", "the worker's admin socket (default: the installed worker's)")
 }
 
 func (c *cli) usageError(format string, args ...any) int {
@@ -288,6 +298,7 @@ func (c *cli) uninstall(args []string) int {
 	flags := c.flags("uninstall")
 	purge := flags.Bool("purge", false, "also delete the worker's state (and its pairing)")
 	yes := flags.Bool("yes", false, "do not ask before changing anything")
+	c.adminFlag(flags)
 
 	if code, done := parse(flags, args); done {
 		return code
@@ -326,7 +337,7 @@ func (c *cli) uninstall(args []string) int {
 // unpairIfPaired unpairs through the running daemon. No daemon is nothing to
 // unpair; ok is false when the caller must stop with code.
 func (c *cli) unpairIfPaired() (code int, ok bool) {
-	client, err := c.dial(c.ctx, admin.DefaultPaths(""))
+	client, err := c.dial(c.ctx, admin.DefaultPaths(c.adminPath))
 
 	switch {
 	case errors.Is(err, fs.ErrPermission):
@@ -385,12 +396,13 @@ func (c *cli) manage(
 func (c *cli) status(args []string) int {
 	flags := c.flags("status")
 	asJSON := flags.Bool("json", false, "print the worker's answer as JSON")
+	c.adminFlag(flags)
 
 	if code, done := parse(flags, args); done {
 		return code
 	}
 
-	client, err := c.dial(c.ctx, admin.DefaultPaths(""))
+	client, err := c.dial(c.ctx, admin.DefaultPaths(c.adminPath))
 	if err != nil {
 		return c.adminFailure(err)
 	}
@@ -450,12 +462,13 @@ func (c *cli) logs(args []string) int {
 
 func (c *cli) pair(args []string) int {
 	flags := c.flags("pair")
+	c.adminFlag(flags)
 
 	if code, done := parse(flags, args); done {
 		return code
 	}
 
-	client, err := c.dial(c.ctx, admin.DefaultPaths(""))
+	client, err := c.dial(c.ctx, admin.DefaultPaths(c.adminPath))
 	if err != nil {
 		return c.adminFailure(err)
 	}
@@ -511,6 +524,7 @@ func (c *cli) awaitPairCode(client adminClient) int {
 func (c *cli) unpair(args []string) int {
 	flags := c.flags("unpair")
 	yes := flags.Bool("yes", false, "do not ask before changing anything")
+	c.adminFlag(flags)
 
 	if code, done := parse(flags, args); done {
 		return code
@@ -520,7 +534,7 @@ func (c *cli) unpair(args []string) int {
 		return code
 	}
 
-	client, err := c.dial(c.ctx, admin.DefaultPaths(""))
+	client, err := c.dial(c.ctx, admin.DefaultPaths(c.adminPath))
 	if err != nil {
 		return c.adminFailure(err)
 	}

@@ -154,6 +154,8 @@ type harness struct {
 	adm *fakeAdmin
 
 	dialErr error
+	// dialPaths are the socket paths the last Dial was given.
+	dialPaths []string
 
 	answer bool
 	askErr error
@@ -207,8 +209,9 @@ func newHarness() *harness {
 		service: func() (service.Service, error) {
 			return h.svc, nil
 		},
-		dial: func(context.Context, []string) (adminClient, error) {
+		dial: func(_ context.Context, paths []string) (adminClient, error) {
 			h.calls = append(h.calls, "Dial")
+			h.dialPaths = paths
 
 			if h.dialErr != nil {
 				return nil, h.dialErr
@@ -294,6 +297,22 @@ func TestStatusJSONPrintsTheAdminAnswer(t *testing.T) {
 
 	if !reflect.DeepEqual(got, h.adm.status) {
 		t.Fatalf("status = %+v, want %+v", got, h.adm.status)
+	}
+}
+
+func TestAdminFlagIsDialledFirst(t *testing.T) {
+	for _, verb := range [][]string{
+		{"status", "--admin", "/tmp/w/admin.sock"},
+		{"pair", "--admin", "/tmp/w/admin.sock"},
+		{"unpair", "--yes", "--admin", "/tmp/w/admin.sock"},
+		{"doctor", "--admin", "/tmp/w/admin.sock"},
+	} {
+		h := newHarness()
+		h.run(verb...)
+
+		if len(h.dialPaths) == 0 || h.dialPaths[0] != "/tmp/w/admin.sock" {
+			t.Fatalf("%s dialled %v, want /tmp/w/admin.sock first", verb[0], h.dialPaths)
+		}
 	}
 }
 

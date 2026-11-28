@@ -30,6 +30,7 @@ var tools = []struct {
 // failed check is a failing exit; a missing tool is a warning.
 func (c *cli) doctor(args []string) int {
 	flags := c.flags("doctor")
+	c.adminFlag(flags)
 
 	if code, done := parse(flags, args); done {
 		return code
@@ -127,7 +128,7 @@ func (c *cli) installedSettings() (service.Settings, error) {
 // adminStatus is the running worker's status, with the permission hint in
 // the error when its socket is out of reach.
 func (c *cli) adminStatus() (admin.StatusResponse, error) {
-	client, err := c.dial(c.ctx, admin.DefaultPaths(""))
+	client, err := c.dial(c.ctx, admin.DefaultPaths(c.adminPath))
 	if errors.Is(err, os.ErrPermission) {
 		return admin.StatusResponse{}, fmt.Errorf("no permission (log out and back in, or run with sudo): %w", err)
 	}
