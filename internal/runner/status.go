@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/watchools/worker/internal/admin"
 	"github.com/watchools/worker/internal/cloud"
 	"github.com/watchools/worker/internal/version"
 )
@@ -29,6 +30,9 @@ const (
 	phasePairing pairingPhase = "pairing"
 	// phasePaired serves the pairing's library.
 	phasePaired pairingPhase = "paired"
+	// phaseDormant was unpaired by the owner and asks the cloud for no pair
+	// code until the owner pairs it.
+	phaseDormant pairingPhase = "dormant"
 )
 
 // pairingStatus is the pairing phase and, while pairing, the user code. The
@@ -53,6 +57,10 @@ func (s *pairingStatus) pairing(userCode string) {
 
 func (s *pairingStatus) paired() {
 	s.set(phasePaired, "")
+}
+
+func (s *pairingStatus) dormant() {
+	s.set(phaseDormant, "")
 }
 
 func (s *pairingStatus) set(phase pairingPhase, userCode string) {
@@ -313,4 +321,69 @@ func (h *lanHandler) servePairing(w http.ResponseWriter, r *http.Request) {
 		UserCode: userCode,
 		Name:     h.name,
 	})
+}
+
+// adminDaemon is the Runner as the admin socket sees it. Its methods run on
+// the admin server goroutines: they read only what Runner shares (status,
+// folders, remote, the configuration and the port bound before the socket)
+// and hand pair and unpair to Run's goroutine.
+type adminDaemon struct {
+	r *Runner
+}
+
+// Status is the status page's data and more, for the owner's own machine.
+func (d adminDaemon) Status() admin.StatusResponse {
+	phase, _ := d.r.status.snapshot()
+
+	var lan []string
+	for _, endpoint := range lanEndpoints(d.r.config.Advertise, d.r.port) {
+		lan = append(lan, endpoint.URL)
+	}
+
+	return admin.StatusResponse{
+		Phase:    string(phase),
+		Name:     d.r.config.Name,
+		Version:  version.Version,
+		Protocol: version.Protocol,
+		Roots:    d.r.config.Roots,
+		Folders:  int(d.r.folders.Load()),
+		Remote:   d.r.remoteStatus(),
+		LAN:      lan,
+	}
+}
+
+func (d adminDaemon) PairCode() (string, error) {
+	phase, userCode := d.r.status.snapshot()
+
+	switch phase {
+	case phaseDormant:
+		return "", admin.ErrDormant
+	case phasePairing:
+		return userCode, nil
+	default:
+		return "", admin.ErrNotPairing
+	}
+}
+
+func (d adminDaemon) Pair() error {
+	return d.r.request(verbPair)
+}
+
+func (d adminDaemon) Unpair() error {
+	return d.r.request(verbUnpair)
+}
+
+// remoteStatus is the current remote source: off without one, connecting
+// while its tunnel is not ready, else ready.
+func (r *Runner) remoteStatus() admin.Remote {
+	remote := r.remote.Load()
+
+	switch {
+	case remote == nil || remote.host == "":
+		return admin.Remote{State: admin.RemoteOff}
+	case remote.viaTunnel && !r.tunnel.Ready():
+		return admin.Remote{State: admin.RemoteConnecting, Host: remote.host}
+	default:
+		return admin.Remote{State: admin.RemoteReady, Host: remote.host}
+	}
 }

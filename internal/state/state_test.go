@@ -136,6 +136,37 @@ func TestWipeRemovesFileResetsFieldsAndKeepsRoots(t *testing.T) {
 	}
 }
 
+func TestDormantSurvivesARestartAndAWipeClearsIt(t *testing.T) {
+	dir := t.TempDir()
+	st := sampleState(t, dir)
+
+	if err := st.Wipe(); err != nil {
+		t.Fatalf("Wipe: %v", err)
+	}
+
+	st.Dormant = true
+	if err := st.Save(); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+
+	got, err := Load(dir)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+
+	if !got.Dormant || got.Token != "" || !reflect.DeepEqual(got.Roots, []string{"/Volumes/Media"}) {
+		t.Fatalf("loaded %+v, want a dormant state with the roots and no token", got)
+	}
+
+	if err := got.Wipe(); err != nil {
+		t.Fatalf("Wipe: %v", err)
+	}
+
+	if got.Dormant {
+		t.Fatal("a wipe must reset Dormant with the pairing")
+	}
+}
+
 func TestWipeWithoutFileIsNotAnError(t *testing.T) {
 	st, err := Load(t.TempDir())
 	if err != nil {

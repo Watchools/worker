@@ -383,6 +383,17 @@ func (c *Client) UploadTree(ctx context.Context, roots []TreeRoot) error {
 	return err
 }
 
+// Unpair deletes this worker from the cloud. A cloud that already forgot the
+// token (401) has done what was asked, so that is success too.
+func (c *Client) Unpair(ctx context.Context) error {
+	err := c.send(ctx, http.MethodDelete, "/worker", true, nil, nil)
+	if errors.Is(err, ErrUnpaired) {
+		return nil
+	}
+
+	return err
+}
+
 // wireItems maps scanned items to the /index item shape. container is the
 // first token of ffprobe's comma separated format_name.
 func wireItems(items []scan.Item) []indexItem {

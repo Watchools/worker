@@ -21,6 +21,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/watchools/worker/internal/admin"
 	"github.com/watchools/worker/internal/capability"
 	"github.com/watchools/worker/internal/cloud"
 	"github.com/watchools/worker/internal/scan"
@@ -152,6 +153,10 @@ type fakeCloud struct {
 	// trees records each PUT /tree body; treeStatus answers it (0 is 204).
 	trees      []map[string]any
 	treeStatus int
+	// deletes counts DELETE /worker; deleteStatus answers it (0 is 204,
+	// which also forgets the token).
+	deletes      int
+	deleteStatus int
 
 	// event receives the path of each request once it has been answered.
 	event chan string
@@ -216,6 +221,17 @@ func (f *fakeCloud) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
+		w.WriteHeader(http.StatusNoContent)
+	case path == "" && r.Method == http.MethodDelete:
+		f.deletes++
+
+		if f.deleteStatus != 0 {
+			reply(w, f.deleteStatus, `{"message":"Server Error"}`)
+
+			return
+		}
+
+		f.validToken = ""
 		w.WriteHeader(http.StatusNoContent)
 	case strings.HasPrefix(path, "/commands/") && strings.HasSuffix(path, "/ack"):
 		id := strings.TrimSuffix(strings.TrimPrefix(path, "/commands/"), "/ack")
@@ -849,23 +865,231 @@ func TestRunBacksOffOnCloudFailures(t *testing.T) {
 	}
 }
 
-func TestPairOnlyPairsAndSavesTheToken(t *testing.T) {
-	h := newHarness(t)
+// shortDir is a directory short enough for the ~104 byte socket path limit
+// of macOS, which a nested t.TempDir() can exceed.
+func shortDir(t *testing.T) string {
+	t.Helper()
 
-	if err := New(h.config).Pair(context.Background()); err != nil {
+	dir, err := os.MkdirTemp("", "wr")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+
+	t.Cleanup(func() {
+		_ = os.Chmod(dir, 0o700)
+		_ = os.RemoveAll(dir)
+	})
+
+	return dir
+}
+
+// adminClient dials the runner's admin socket, waiting for Run to bind it.
+func (h *harness) adminClient() *admin.Client {
+	h.t.Helper()
+
+	deadline := time.Now().Add(10 * time.Second)
+
+	for {
+		client, err := admin.Dial(context.Background(), []string{h.config.Admin})
+		if err == nil {
+			return client
+		}
+
+		if time.Now().After(deadline) {
+			h.t.Fatalf("admin socket never answered: %v", err)
+		}
+
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// rawAdminStatus is the GET /status body, read without the admin Client.
+func (h *harness) rawAdminStatus() string {
+	h.t.Helper()
+
+	client := &http.Client{
+		Transport: &http.Transport{
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				return (&net.Dialer{}).DialContext(ctx, "unix", h.config.Admin)
+			},
+		},
+	}
+
+	response, err := client.Get("http://admin/status")
+	if err != nil {
+		h.t.Fatalf("GET /status: %v", err)
+	}
+	defer response.Body.Close()
+
+	raw, _ := io.ReadAll(response.Body)
+
+	return string(raw)
+}
+
+func (h *harness) counts() (deletes, starts, polls int) {
+	h.cloud.mu.Lock()
+	defer h.cloud.mu.Unlock()
+
+	return h.cloud.deletes, len(h.cloud.startNames), len(h.cloud.polls)
+}
+
+func TestUnpairOverTheAdminSocketLeavesTheWorkerDormantUntilPair(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	h := newHarness(t, root)
+	h.config.Admin = filepath.Join(shortDir(t), "admin.sock")
+
+	// 1. A paired, polling worker reports its phase and never a secret.
+	stop := h.start()
+	h.cloud.waitFor(func(f *fakeCloud) bool {
+		return len(f.polls) >= 1
+	})
+
+	client := h.adminClient()
+
+	status, err := client.Status(ctx)
+	if err != nil || status.Phase != "paired" || status.Name != "Test Mac" || status.Protocol != 1 ||
+		fmt.Sprint(status.Roots) != fmt.Sprint([]string{root}) || status.Remote.State != admin.RemoteOff ||
+		fmt.Sprint(status.LAN) != fmt.Sprintf("[http://127.0.0.1:%d]", h.port) {
+		t.Fatalf("status = %+v, %v", status, err)
+	}
+
+	if raw := h.rawAdminStatus(); strings.Contains(raw, "token") || strings.Contains(raw, "secret") {
+		t.Fatalf("status body = %s, want no token", raw)
+	}
+
+	// 2. Unpair deletes the worker in the cloud once and forgets the pairing.
+	if err := client.Unpair(ctx); err != nil {
+		t.Fatalf("Unpair: %v", err)
+	}
+
+	deletes, starts, _ := h.counts()
+	if deletes != 1 || starts != 1 {
+		t.Fatalf("deletes %d, pair starts %d; want 1 and 1", deletes, starts)
+	}
+
+	st := h.state()
+	if st.Token != "" || st.WorkerID != "" || !st.Dormant || fmt.Sprint(st.Roots) != fmt.Sprint([]string{root}) {
+		t.Fatalf("state = %+v, want a dormant state that kept the roots", st)
+	}
+
+	if _, err := client.PairCode(ctx); !errors.Is(err, admin.ErrDormant) {
+		t.Fatalf("PairCode err = %v, want ErrDormant", err)
+	}
+
+	if ping := h.ping(); ping["error"] != "not_paired" {
+		t.Fatalf("ping = %v, want not_paired", ping)
+	}
+
+	// 3. A dormant worker's unpair calls nobody.
+	if err := client.Unpair(ctx); err != nil {
+		t.Fatalf("second Unpair: %v", err)
+	}
+
+	if err := stop(); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	// 4. A restart on the dormant state asks the cloud for no pair code.
+	stop = h.start()
+	client = h.adminClient()
+
+	if status, err := client.Status(ctx); err != nil || status.Phase != "dormant" {
+		t.Fatalf("status after restart = %+v, %v; want dormant", status, err)
+	}
+
+	if deletes, again, _ := h.counts(); deletes != 1 || again != starts {
+		t.Fatalf("deletes %d, pair starts %d after restart; want 1 and %d", deletes, again, starts)
+	}
+
+	// 5. Pair ends dormancy, and the worker pairs and polls again.
+	if err := client.Pair(ctx); err != nil {
 		t.Fatalf("Pair: %v", err)
 	}
 
-	if st := h.state(); st.Token != "worker-token-secret-1" || st.WorkerID != h.cloud.workerID {
-		t.Fatalf("state = %+v", st)
+	_, _, polls := h.counts()
+	h.cloud.waitFor(func(f *fakeCloud) bool {
+		return len(f.polls) > polls
+	})
+
+	if err := stop(); err != nil {
+		t.Fatalf("Run: %v", err)
 	}
 
-	if len(h.cloud.polls) != 0 || h.cloud.startNames[0] != "Test Mac" {
-		t.Fatalf("polls %d, names %v", len(h.cloud.polls), h.cloud.startNames)
+	if _, again, _ := h.counts(); again != starts+1 {
+		t.Fatalf("pair starts = %d, want %d", again, starts+1)
 	}
 
-	if h.cloud.startLANs[0] != nil {
-		t.Fatalf("pair/start lan = %v, want none: pair serves no LAN", h.cloud.startLANs[0])
+	if st := h.state(); st.Dormant || st.Token != "worker-token-secret-2" {
+		t.Fatalf("state = %+v, want paired again", st)
+	}
+}
+
+func TestAnUnpairTheCloudRefusesKeepsThePairing(t *testing.T) {
+	ctx := context.Background()
+	h := newHarness(t, t.TempDir())
+	h.config.Admin = filepath.Join(shortDir(t), "admin.sock")
+	h.cloud.deleteStatus = http.StatusInternalServerError
+
+	stop := h.start()
+	h.cloud.waitFor(func(f *fakeCloud) bool {
+		return len(f.polls) >= 1
+	})
+
+	client := h.adminClient()
+
+	err := client.Unpair(ctx)
+	if err == nil || !strings.Contains(err.Error(), "unexpected status 500") || strings.Contains(err.Error(), "secret") {
+		t.Fatalf("Unpair err = %v, want the cloud's failure without a secret", err)
+	}
+
+	_, _, polls := h.counts()
+	h.cloud.waitFor(func(f *fakeCloud) bool {
+		return len(f.polls) > polls
+	})
+
+	if status, err := client.Status(ctx); err != nil || status.Phase != "paired" {
+		t.Fatalf("status = %+v, %v; want still paired", status, err)
+	}
+
+	if err := stop(); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	if st := h.state(); st.Dormant || st.Token != "worker-token-secret-1" {
+		t.Fatalf("state = %+v, want the pairing kept", st)
+	}
+}
+
+func TestAnUnwritableAdminDirectoryIsLoggedAndTheWorkerServes(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root writes any directory")
+	}
+
+	dir := shortDir(t)
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Fatalf("chmod: %v", err)
+	}
+
+	h := newHarness(t, t.TempDir())
+	h.config.Admin = filepath.Join(dir, "admin.sock")
+
+	stop := h.start()
+	h.cloud.waitFor(func(f *fakeCloud) bool {
+		return len(f.polls) >= 1
+	})
+
+	ping := h.ping()
+	if err := stop(); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	if ping["worker_id"] != h.cloud.workerID {
+		t.Fatalf("ping = %v, want the paired worker serving", ping)
+	}
+
+	if logs := h.logs.String(); !strings.Contains(logs, "admin socket") {
+		t.Fatalf("logs = %q, want the bind failure", logs)
 	}
 }
 

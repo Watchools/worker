@@ -55,10 +55,20 @@ func TestRunHelpListsEveryFlag(t *testing.T) {
 		t.Fatalf("exit code = %d, want 0", code)
 	}
 
-	for _, flag := range []string{"-cloud", "-root", "-state", "-listen", "-advertise", "-name"} {
+	for _, flag := range []string{"-cloud", "-root", "-state", "-listen", "-advertise", "-name", "-admin"} {
 		if !strings.Contains(stderr, flag) {
 			t.Fatalf("help = %q, want it to list %s", stderr, flag)
 		}
+	}
+}
+
+func TestRunNameDefaultsToTheEnvironment(t *testing.T) {
+	t.Setenv("WATCHOOLS_WORKER_NAME", "Attic NAS")
+
+	_, _, stderr := execute("run", "--help")
+
+	if !strings.Contains(stderr, `(default "Attic NAS")`) {
+		t.Fatalf("help = %q, want the name default to be the environment value", stderr)
 	}
 }
 
@@ -72,29 +82,13 @@ func TestRunAdvertiseDefaultsToTheEnvironment(t *testing.T) {
 	}
 }
 
-func TestPairHelpListsItsFlags(t *testing.T) {
-	code, _, stderr := execute("pair", "--help")
-
-	if code != 0 {
-		t.Fatalf("exit code = %d, want 0", code)
-	}
-
-	for _, flag := range []string{"-cloud", "-state", "-name"} {
-		if !strings.Contains(stderr, flag) {
-			t.Fatalf("help = %q, want it to list %s", stderr, flag)
-		}
-	}
-}
-
 func TestRunCloudDefaultsToProduction(t *testing.T) {
 	t.Setenv("WATCHOOLS_CLOUD", "")
 
-	for _, command := range []string{"run", "pair"} {
-		_, _, stderr := execute(command, "--help")
+	_, _, stderr := execute("run", "--help")
 
-		if !strings.Contains(stderr, `(default "https://api.watchools.com/api/v1")`) {
-			t.Fatalf("%s help = %q, want the production cloud as the default", command, stderr)
-		}
+	if !strings.Contains(stderr, `(default "https://api.watchools.com/api/v1")`) {
+		t.Fatalf("help = %q, want the production cloud as the default", stderr)
 	}
 }
 
@@ -140,14 +134,6 @@ func TestRunRequiresCloudAndRoot(t *testing.T) {
 		if !strings.Contains(stderr, missing+" is required") {
 			t.Fatalf("without %s: stderr = %q", missing, stderr)
 		}
-	}
-}
-
-func TestPairRequiresCloud(t *testing.T) {
-	code, _, stderr := execute("pair", "--cloud", "", "--state", t.TempDir())
-
-	if code != 2 || !strings.Contains(stderr, "--cloud is required") {
-		t.Fatalf("exit code = %d, stderr = %q", code, stderr)
 	}
 }
 

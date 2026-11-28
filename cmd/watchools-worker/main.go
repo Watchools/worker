@@ -17,6 +17,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/watchools/worker/internal/admin"
 	"github.com/watchools/worker/internal/runner"
 	"github.com/watchools/worker/internal/scan"
 	"github.com/watchools/worker/internal/version"
@@ -52,13 +53,15 @@ const (
 	// rescanIntervalEnv is the default of --rescan-interval.
 	rescanIntervalEnv     = "WATCHOOLS_WORKER_RESCAN_INTERVAL"
 	defaultRescanInterval = 30 * time.Minute
+
+	// nameEnv is the default of --name, else the host name.
+	nameEnv = "WATCHOOLS_WORKER_NAME"
 )
 
 const usage = `usage: watchools-worker <command> [flags]
 
 commands:
   run      serve the library and keep polling the cloud
-  pair     pair this worker with an account
   version  print the version and protocol
 
 run flags:
@@ -78,9 +81,11 @@ run flags:
                       ` + defaultCloudflared + ` on PATH)
   --rescan-interval <d>  rescan and upload every folder this often, e.g. 30m; 0 turns
                       it off (default $` + rescanIntervalEnv + `, else 30m)
-  --name <name>       name shown in the app (default the host name)
-
-pair flags: --cloud, --state, --name
+  --name <name>       name shown in the app (default $` + nameEnv + `, else the
+                      host name)
+  --admin <path>      admin socket for status, pair and unpair (default
+                      $RUNTIME_DIRECTORY/admin.sock, else <state>/admin.sock;
+                      \\.\pipe\watchools-worker on Windows)
 `
 
 // stringList is a repeatable string flag.
@@ -96,7 +101,7 @@ func (l *stringList) Set(value string) error {
 	return nil
 }
 
-// common holds the flags run and pair share.
+// common holds the flags that name the worker and where it keeps its state.
 type common struct {
 	cloud string
 	state string
@@ -122,8 +127,6 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return exitOK
 	case "run":
 		return runServe(args[1:], stderr)
-	case "pair":
-		return runPair(args[1:], stderr)
 	default:
 		fmt.Fprintf(stderr, "unknown command %q\n\n%s", args[0], usage)
 
@@ -160,6 +163,11 @@ func runServe(args []string, stderr io.Writer) int {
 	}
 
 	rescanInterval := flags.Duration("rescan-interval", rescanDefault, "rescan every folder this often; 0 is off")
+	adminPath := flags.String(
+		"admin",
+		"",
+		"admin socket path (default $RUNTIME_DIRECTORY/admin.sock, else <state>/admin.sock)",
+	)
 
 	if code, done := parse(flags, args); done {
 		return code
@@ -196,6 +204,11 @@ func runServe(args []string, stderr io.Writer) int {
 		return exitUsage
 	}
 
+	// The default socket lives in the state directory, known only now.
+	if *adminPath == "" {
+		*adminPath = admin.DefaultListenPath(shared.state)
+	}
+
 	logger := log.New(stderr, "", log.LstdFlags)
 	worker := runner.New(runner.Config{
 		CloudURL:       shared.cloud,
@@ -208,6 +221,7 @@ func runServe(args []string, stderr io.Writer) int {
 		RemoteHost:     remoteHost,
 		Name:           shared.name,
 		RescanInterval: *rescanInterval,
+		Admin:          *adminPath,
 		Prober:         scan.NewFFProbe(),
 		Logger:         logger,
 	})
@@ -215,37 +229,12 @@ func runServe(args []string, stderr io.Writer) int {
 	return finish(logger, worker.Run)
 }
 
-func runPair(args []string, stderr io.Writer) int {
-	flags := flag.NewFlagSet("pair", flag.ContinueOnError)
-	flags.SetOutput(stderr)
-
-	shared := commonFlags(flags)
-
-	if code, done := parse(flags, args); done {
-		return code
-	}
-
-	if code, ok := shared.check(stderr); !ok {
-		return code
-	}
-
-	logger := log.New(stderr, "", log.LstdFlags)
-	worker := runner.New(runner.Config{
-		CloudURL: shared.cloud,
-		StateDir: shared.state,
-		Name:     shared.name,
-		Logger:   logger,
-	})
-
-	return finish(logger, worker.Pair)
-}
-
 func commonFlags(flags *flag.FlagSet) *common {
 	shared := &common{}
 
 	flags.StringVar(&shared.cloud, "cloud", envOr(cloudEnv, defaultCloud), "cloud API base")
 	flags.StringVar(&shared.state, "state", defaultStateDir(), "state directory")
-	flags.StringVar(&shared.name, "name", defaultName(), "name shown in the app")
+	flags.StringVar(&shared.name, "name", envOr(nameEnv, defaultName()), "name shown in the app")
 
 	return shared
 }

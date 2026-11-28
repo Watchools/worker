@@ -44,6 +44,10 @@ type State struct {
 	// from the owner (--root or config), so a wipe keeps them.
 	Roots []string `json:"roots"`
 
+	// Dormant is set by the owner's unpair: the worker then asks the cloud
+	// for no pair code until the owner's pair clears it. A wipe resets it.
+	Dormant bool `json:"dormant,omitempty"`
+
 	dir string
 }
 
