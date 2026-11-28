@@ -48,6 +48,19 @@ func TestNoSubcommandPrintsUsage(t *testing.T) {
 	}
 }
 
+func TestUsageListsEveryVerb(t *testing.T) {
+	_, _, stderr := execute()
+
+	for _, verb := range []string{
+		"install", "uninstall", "start", "stop", "restart", "status", "logs", "pair", "unpair",
+		"roots", "config", "doctor", "update", "version", "run",
+	} {
+		if !strings.Contains(stderr, "\n  "+verb+" ") {
+			t.Fatalf("usage = %q, want a line for %s", stderr, verb)
+		}
+	}
+}
+
 func TestRunHelpListsEveryFlag(t *testing.T) {
 	code, _, stderr := execute("run", "--help")
 

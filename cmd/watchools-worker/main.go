@@ -20,7 +20,7 @@ import (
 	"github.com/watchools/worker/internal/admin"
 	"github.com/watchools/worker/internal/runner"
 	"github.com/watchools/worker/internal/scan"
-	"github.com/watchools/worker/internal/version"
+	"github.com/watchools/worker/internal/service"
 )
 
 const (
@@ -61,8 +61,24 @@ const (
 const usage = `usage: watchools-worker <command> [flags]
 
 commands:
-  run      serve the library and keep polling the cloud
-  version  print the version and protocol
+  install    install the service and start it
+               [--root <dir>]... [--cloud <url>] [--name <name>] [--dry-run] [--yes]
+  uninstall  stop and remove the service [--purge] [--yes]
+  start      start the service
+  stop       stop the service
+  restart    restart the service
+  status     show the worker's state [--json]
+  logs       print the worker's log [-f]
+  pair       get a pair code for the app's Add source > Watchools Sunucusu
+  unpair     delete the worker from the cloud and forget the pairing [--yes]
+  roots      list | add <dir> | remove <dir>: the folders the worker may expose
+  config     get <key> | set <key> <value>: name, rescan-interval or cloud
+  doctor     check the tools, the admin socket, the cloud and the roots
+  update     replace this binary with the latest release [--version <vX>] [--check]
+  version    print the version and protocol
+  run        serve the library and keep polling the cloud (what the service runs)
+
+Write commands on Linux need root: run them with sudo.
 
 run flags:
   --cloud <url>       cloud API base (default $` + cloudEnv + `, else
@@ -112,26 +128,13 @@ func main() {
 	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
 }
 
-// run dispatches one subcommand and returns the process exit code.
+// run dispatches one subcommand against the real host and returns the process
+// exit code.
 func run(args []string, stdout, stderr io.Writer) int {
-	if len(args) == 0 {
-		fmt.Fprint(stderr, usage)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 
-		return exitUsage
-	}
-
-	switch args[0] {
-	case "version":
-		fmt.Fprintf(stdout, "watchools-worker %s (protocol %d)\n", version.Version, version.Protocol)
-
-		return exitOK
-	case "run":
-		return runServe(args[1:], stderr)
-	default:
-		fmt.Fprintf(stderr, "unknown command %q\n\n%s", args[0], usage)
-
-		return exitUsage
-	}
+	return newCLI(ctx, stdout, stderr).dispatch(args)
 }
 
 func runServe(args []string, stderr io.Writer) int {
@@ -209,24 +212,64 @@ func runServe(args []string, stderr io.Writer) int {
 		*adminPath = admin.DefaultListenPath(shared.state)
 	}
 
-	logger := log.New(stderr, "", log.LstdFlags)
-	worker := runner.New(runner.Config{
-		CloudURL:       shared.cloud,
-		Roots:          roots,
-		StateDir:       shared.state,
-		Listen:         *listen,
-		Advertise:      *advertise,
-		Cloudflared:    *cloudflared,
-		TunnelToken:    tunnelToken,
-		RemoteHost:     remoteHost,
-		Name:           shared.name,
-		RescanInterval: *rescanInterval,
-		Admin:          *adminPath,
-		Prober:         scan.NewFFProbe(),
-		Logger:         logger,
-	})
+	serve := func(ctx context.Context, logger *log.Logger) error {
+		return runner.New(runner.Config{
+			CloudURL:       shared.cloud,
+			Roots:          roots,
+			StateDir:       shared.state,
+			Listen:         *listen,
+			Advertise:      *advertise,
+			Cloudflared:    *cloudflared,
+			TunnelToken:    tunnelToken,
+			RemoteHost:     remoteHost,
+			Name:           shared.name,
+			RescanInterval: *rescanInterval,
+			Admin:          *adminPath,
+			Prober:         scan.NewFFProbe(),
+			Logger:         logger,
+		}).Run(ctx)
+	}
 
-	return finish(logger, worker.Run)
+	underSCM, err := service.IsService()
+	if err != nil {
+		fmt.Fprintf(stderr, "service manager: %v\n", err)
+
+		return exitFailure
+	}
+
+	if underSCM {
+		return runUnderSCM(stderr, serve)
+	}
+
+	logger := log.New(stderr, "", log.LstdFlags)
+
+	return finish(logger, func(ctx context.Context) error {
+		return serve(ctx, logger)
+	})
+}
+
+// runUnderSCM serves as a Windows service. RunAsService points os.Stderr at
+// worker.log before it calls back, so the logger is built from os.Stderr
+// inside the callback, and the run error is logged there, while the file is
+// still open.
+func runUnderSCM(stderr io.Writer, serve func(context.Context, *log.Logger) error) int {
+	err := service.RunAsService(context.Background(), func(ctx context.Context) error {
+		logger := log.New(os.Stderr, "", log.LstdFlags)
+
+		err := serve(ctx, logger)
+		if err != nil {
+			logger.Print(err)
+		}
+
+		return err
+	})
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+
+		return exitFailure
+	}
+
+	return exitOK
 }
 
 func commonFlags(flags *flag.FlagSet) *common {
