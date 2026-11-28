@@ -613,3 +613,36 @@ func TestUploadTreeOnACloudWithoutTheRouteIsErrTreeUnsupported(t *testing.T) {
 		t.Fatalf("500: err = %v, want a plain transient error", err)
 	}
 }
+
+func TestUnpairDeletesTheWorkerWithTheBearer(t *testing.T) {
+	fake, client := newFakeCloud(t)
+	fake.on("/api/v1/worker", 204, ``)
+
+	if err := client.Unpair(context.Background()); err != nil {
+		t.Fatalf("Unpair: %v", err)
+	}
+
+	got := fake.received()
+	if len(got) != 1 || got[0].method != http.MethodDelete || got[0].auth != "Bearer "+workerToken {
+		t.Fatalf("requests = %+v, want one DELETE with the bearer", got)
+	}
+}
+
+func TestUnpairOfAWorkerTheCloudAlreadyForgotIsDone(t *testing.T) {
+	fake, client := newFakeCloud(t)
+	fake.on("/api/v1/worker", 401, `{"message":"Unauthenticated."}`)
+
+	if err := client.Unpair(context.Background()); err != nil {
+		t.Fatalf("Unpair after the worker was deleted: %v, want nil", err)
+	}
+}
+
+func TestUnpairFailingOnTheCloudIsAnError(t *testing.T) {
+	fake, client := newFakeCloud(t)
+	fake.on("/api/v1/worker", 500, `{"message":"Server Error"}`)
+
+	err := client.Unpair(context.Background())
+	if err == nil || errors.Is(err, ErrUnpaired) || strings.Contains(err.Error(), workerToken) {
+		t.Fatalf("err = %v, want a plain error without the token", err)
+	}
+}

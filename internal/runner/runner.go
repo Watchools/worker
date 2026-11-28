@@ -12,13 +12,13 @@ import (
 	"log"
 	"net"
 	"net/http"
-	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/watchools/worker/internal/admin"
 	"github.com/watchools/worker/internal/capability"
 	"github.com/watchools/worker/internal/cloud"
 	"github.com/watchools/worker/internal/grant"
@@ -71,8 +71,11 @@ type Config struct {
 	// folder is rescanned without a scan command, uploading only the folders
 	// whose files changed; 0 turns the timed rescan off.
 	RescanInterval time.Duration
-	Prober         scan.Prober
-	Logger         *log.Logger
+	// Admin is the admin socket path (a named pipe name on Windows); empty
+	// serves none. It is never a TCP address.
+	Admin  string
+	Prober scan.Prober
+	Logger *log.Logger
 
 	// Wait sleeps d or until ctx ends, returning ctx's error then. Nil
 	// sleeps for real; tests record the cadence instead of living it.
@@ -82,10 +85,11 @@ type Config struct {
 }
 
 // Runner owns the worker's state. Every method runs on the goroutine that
-// called Run or Pair, except the timed rescan, which runs on its own
-// goroutine under scanMu while the poll loop goes on; the LAN server
-// goroutines only read the cloud keys and the clock offset, through trust,
-// and the pairing phase, through status.
+// called Run, except the timed rescan, which runs on its own goroutine under
+// scanMu while the poll loop goes on; the LAN server goroutines only read the
+// cloud keys and the clock offset, through trust, and the pairing phase,
+// through status. The admin verbs read status, folders and remote, and hand
+// pair and unpair to Run's goroutine through request.
 type Runner struct {
 	config Config
 	log    *log.Logger
@@ -113,12 +117,16 @@ type Runner struct {
 	port       int
 	capability capability.Capability
 
-	// tunnel runs cloudflared for the current remote source. remoteHost is
-	// that source's public host ("" for none), read by the LAN server
-	// goroutines; viaTunnel says it is reachable only while tunnel is ready.
-	tunnel     *tunnel.Supervisor
-	remoteHost atomic.Pointer[string]
-	viaTunnel  bool
+	// folders is len(state.Folders) for the admin status, which must not
+	// wait on scanMu through a scan.
+	folders atomic.Int64
+
+	// tunnel runs cloudflared for the current remote source. remote is that
+	// source, read by the LAN server and admin goroutines; viaTunnel is Run's
+	// own copy of remote.viaTunnel.
+	tunnel    *tunnel.Supervisor
+	remote    atomic.Pointer[remoteSource]
+	viaTunnel bool
 	// remoteOff is the cloud's remote_access false, kept until a poll says
 	// true; it overrides every remote source.
 	remoteOff bool
@@ -130,17 +138,54 @@ type Runner struct {
 	treeHash    [sha256.Size]byte
 	treeOff     atomic.Bool
 	treeWalking atomic.Bool
+
+	// verbMu runs one admin pair or unpair at a time. controlMu guards
+	// pending, the verb waiting for Run's goroutine, and interrupt, which
+	// cancels the current session so that goroutine takes it. stopped is
+	// closed when Run returns.
+	verbMu    sync.Mutex
+	controlMu sync.Mutex
+	pending   *verbRequest
+	interrupt context.CancelFunc
+	stopped   chan struct{}
 }
+
+// remoteSource is the public host of the current remote source ("" for
+// none) and whether it goes through cloudflared.
+type remoteSource struct {
+	host      string
+	viaTunnel bool
+}
+
+// adminVerb is a write the admin socket hands to Run's goroutine.
+type adminVerb int
+
+const (
+	// verbPair ends dormancy.
+	verbPair adminVerb = iota
+	// verbUnpair deletes the worker in the cloud and makes it dormant.
+	verbUnpair
+)
+
+// verbRequest is one admin verb and where its outcome goes.
+type verbRequest struct {
+	verb adminVerb
+	done chan error
+}
+
+// errStopped answers a verb that arrived as Run ended.
+var errStopped = errors.New("the worker is stopping")
 
 // New builds a Runner for config.
 func New(config Config) *Runner {
 	status := newPairingStatus()
 	r := &Runner{
-		config: config,
-		log:    config.Logger,
-		wait:   config.Wait,
-		trust:  &trust{},
-		status: status,
+		config:  config,
+		log:     config.Logger,
+		wait:    config.Wait,
+		trust:   &trust{},
+		status:  status,
+		stopped: make(chan struct{}),
 		lan: &lanHandler{
 			status: status,
 			local:  newLocalRule(config),
@@ -172,32 +217,17 @@ func New(config Config) *Runner {
 	return r
 }
 
-// Pair pairs the worker and saves the token, without serving. A worker that
-// is already paired is left as it is. It returns nil when ctx ends.
-func (r *Runner) Pair(ctx context.Context) error {
-	if err := r.load(); err != nil {
-		return err
-	}
-
-	if r.state.Token != "" {
-		r.log.Printf(
-			"Already paired as worker %s; delete %s to pair again.",
-			r.state.WorkerID,
-			filepath.Join(r.config.StateDir, state.FileName),
-		)
-
-		return nil
-	}
-
-	return quiet(ctx, r.pair(ctx))
-}
-
 // Run pairs when the state holds no token, serves the LAN and polls until
 // ctx ends, which is a clean nil. A 401 from the cloud wipes the pairing and
-// pairs again. It returns an error for what retrying cannot fix: a protocol
-// the cloud refuses (a *cloud.ProtocolError), a denied pairing, a port in
-// use, an unwritable state directory.
+// pairs again. The owner's unpair on the admin socket deletes the worker in
+// the cloud and leaves it dormant, across restarts too: it serves the LAN
+// status page and asks the cloud for nothing until the owner's pair. It
+// returns an error for what retrying cannot fix: a protocol the cloud refuses
+// (a *cloud.ProtocolError), a denied pairing, a port in use, an unwritable
+// state directory. A Runner runs once.
 func (r *Runner) Run(ctx context.Context) error {
+	defer close(r.stopped)
+
 	// 1. Load the state; the flags are the owner's word on the roots.
 	if err := r.load(); err != nil {
 		return err
@@ -206,6 +236,10 @@ func (r *Runner) Run(ctx context.Context) error {
 	r.state.Roots = r.config.Roots
 	if err := r.state.Save(); err != nil {
 		return err
+	}
+
+	if r.state.Dormant {
+		r.status.dormant()
 	}
 
 	// 2. Bind the LAN port before pairing, so a port in use fails the start
@@ -217,7 +251,11 @@ func (r *Runner) Run(ctx context.Context) error {
 	defer stopServing()
 	defer r.tunnel.Stop()
 
-	// 3. The capability is a property of the machine: measure it once.
+	// 3. The admin socket comes after the LAN bind, whose port its status
+	// reports; a worker that cannot bind it still serves.
+	defer r.serveAdmin()()
+
+	// 4. The capability is a property of the machine: measure it once.
 	probe := r.config.Probe
 	if probe == nil {
 		probe = capability.Probe
@@ -225,18 +263,22 @@ func (r *Runner) Run(ctx context.Context) error {
 
 	r.capability = probe(ctx)
 
-	// 4. Pair, then poll until the cloud forgets the worker or ctx ends.
+	// 5. Run sessions until ctx ends. A session ends when the cloud forgets
+	// the worker, or when an admin verb interrupts it to run here, where
+	// nothing else touches the state.
 	for {
-		if r.state.Token == "" {
-			if err := r.pair(ctx); err != nil {
-				return quiet(ctx, err)
-			}
+		err := r.runSession(ctx)
+		if ctx.Err() != nil {
+			return nil
 		}
 
-		r.activate()
+		if request := r.takeRequest(); request != nil {
+			request.done <- r.runVerb(ctx, request.verb)
 
-		err := r.poll(ctx)
-		if ctx.Err() == nil && errors.Is(err, cloud.ErrUnpaired) {
+			continue
+		}
+
+		if errors.Is(err, cloud.ErrUnpaired) {
 			if err := r.unpair(); err != nil {
 				return err
 			}
@@ -244,8 +286,164 @@ func (r *Runner) Run(ctx context.Context) error {
 			continue
 		}
 
-		return quiet(ctx, err)
+		return err
 	}
+}
+
+// runSession waits while the worker is dormant, else pairs when the state
+// holds no token, then serves and polls, all under a context an admin verb
+// can cancel.
+func (r *Runner) runSession(ctx context.Context) error {
+	session, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	r.arm(cancel)
+	defer r.arm(nil)
+
+	if r.state.Dormant {
+		r.status.dormant()
+		r.log.Print("Unpaired by the owner; waiting for a pair request on the admin socket.")
+		<-session.Done()
+
+		return session.Err()
+	}
+
+	if r.state.Token == "" {
+		if err := r.pair(session); err != nil {
+			return err
+		}
+	}
+
+	r.activate()
+
+	return r.poll(session)
+}
+
+// arm makes cancel the interrupt of the current session (nil between
+// sessions). A verb that arrived in between cancels the new session at once.
+func (r *Runner) arm(cancel context.CancelFunc) {
+	r.controlMu.Lock()
+	defer r.controlMu.Unlock()
+
+	r.interrupt = cancel
+
+	if cancel != nil && r.pending != nil {
+		cancel()
+	}
+}
+
+// takeRequest returns the waiting verb, if any, and clears it.
+func (r *Runner) takeRequest() *verbRequest {
+	r.controlMu.Lock()
+	defer r.controlMu.Unlock()
+
+	request := r.pending
+	r.pending = nil
+
+	return request
+}
+
+// request hands verb to Run's goroutine and waits for its outcome. A verb
+// that would change nothing (pair while not dormant, unpair while dormant)
+// returns at once without interrupting the session. It runs on an admin
+// server goroutine.
+func (r *Runner) request(verb adminVerb) error {
+	r.verbMu.Lock()
+	defer r.verbMu.Unlock()
+
+	// 1. Only Run's goroutine moves the phase into or out of dormant, and it
+	// does so only for a verb, which verbMu keeps to this one.
+	phase, _ := r.status.snapshot()
+
+	switch {
+	case verb == verbPair && phase != phaseDormant:
+		return nil
+	case verb == verbUnpair && phase == phaseDormant:
+		return nil
+	}
+
+	// 2. Interrupt the session so Run's goroutine takes the verb.
+	request := &verbRequest{
+		verb: verb,
+		done: make(chan error, 1),
+	}
+
+	r.controlMu.Lock()
+	r.pending = request
+	if r.interrupt != nil {
+		r.interrupt()
+	}
+	r.controlMu.Unlock()
+
+	// 3. A verb, once taken, runs to its end whoever still waits for it.
+	select {
+	case err := <-request.done:
+		return err
+	case <-r.stopped:
+		return errStopped
+	}
+}
+
+// runVerb runs an admin verb on Run's goroutine, between sessions.
+func (r *Runner) runVerb(ctx context.Context, verb adminVerb) error {
+	if verb == verbPair {
+		return r.wake()
+	}
+
+	return r.goDormant(ctx)
+}
+
+// wake ends dormancy; the next session asks the cloud for a pair code.
+func (r *Runner) wake() error {
+	if !r.state.Dormant {
+		return nil
+	}
+
+	r.state.Dormant = false
+	if err := r.state.Save(); err != nil {
+		r.state.Dormant = true
+
+		return err
+	}
+
+	r.status.connecting()
+	r.log.Print("Pair requested by the owner.")
+
+	return nil
+}
+
+// goDormant is the owner's unpair: the cloud deletes the worker, the worker
+// forgets the pairing as a 401 does, and stays dormant until wake. A cloud
+// that cannot be reached leaves the pairing as it was.
+func (r *Runner) goDormant(ctx context.Context) error {
+	if r.state.Dormant {
+		return nil
+	}
+
+	// 1. The cloud first, so a failure leaves a working pairing. A worker
+	// still pairing holds no token and has nothing to delete.
+	if r.state.Token != "" {
+		if err := r.client.Unpair(ctx); err != nil {
+			return fmt.Errorf("unpair: %w", err)
+		}
+	}
+
+	if err := r.forgetPairing(); err != nil {
+		return err
+	}
+
+	// 2. Dormant survives a restart, so the worker never shows a new code
+	// the owner did not ask for.
+	r.state.Dormant = true
+	r.status.dormant()
+
+	if err := r.state.Save(); err != nil {
+		return err
+	}
+
+	r.log.Print("Unpaired by the owner.")
+
+	return nil
 }
 
 func (r *Runner) load() error {
@@ -255,8 +453,29 @@ func (r *Runner) load() error {
 	}
 
 	r.state = loaded
+	r.folders.Store(int64(len(loaded.Folders)))
 
 	return nil
+}
+
+// serveAdmin binds the admin socket and serves the verbs on it, returning
+// the func that stops it. A bind failure is logged, never fatal: the worker
+// serves the same without one.
+func (r *Runner) serveAdmin() func() {
+	if r.config.Admin == "" {
+		return func() {}
+	}
+
+	listener, err := admin.Listen(r.config.Admin)
+	if err != nil {
+		r.log.Printf("Serving without the admin channel: %v", err)
+
+		return func() {}
+	}
+
+	r.log.Printf("Admin socket on %s", r.config.Admin)
+
+	return admin.Serve(listener, adminDaemon{r: r}, r.log)
 }
 
 // serveLAN binds the listen address and serves r.lan on it. The returned
@@ -379,17 +598,28 @@ func (r *Runner) activate() {
 	r.status.paired()
 }
 
-// unpair forgets everything the cloud gave the worker: sessions, spent jtis
-// (with the server), cloud keys, folders, the token and the tunnel, which
-// stops. The roots stay.
+// unpair is the answer to a 401: forget the pairing, then pair again.
 func (r *Runner) unpair() error {
 	r.log.Print("The cloud no longer knows this worker; pairing again.")
 
+	return r.forgetPairing()
+}
+
+// forgetPairing forgets everything the cloud gave the worker: sessions,
+// spent jtis (with the server), cloud keys, folders, the token and the
+// tunnel, which stops. The roots stay. A worker still on its first pairing
+// has no server yet.
+func (r *Runner) forgetPairing() error {
 	r.lan.current.Store(nil)
 	r.status.connecting()
-	r.server.RevokeAll()
+
+	if r.server != nil {
+		r.server.RevokeAll()
+	}
+
 	r.trust.set(nil, 0)
 	r.syncRemote("", "")
+	r.folders.Store(0)
 
 	return r.state.Wipe()
 }
@@ -424,13 +654,16 @@ func (r *Runner) applyRemoteAccess(allowed *bool) {
 func (r *Runner) syncRemote(token, host string) {
 	r.tunnel.Set(token)
 	r.viaTunnel = token != ""
-	r.remoteHost.Store(&host)
+	r.remote.Store(&remoteSource{
+		host:      host,
+		viaTunnel: r.viaTunnel,
+	})
 }
 
 // currentRemoteHost is the remote host for the LAN server goroutines.
 func (r *Runner) currentRemoteHost() string {
-	if host := r.remoteHost.Load(); host != nil {
-		return *host
+	if remote := r.remote.Load(); remote != nil {
+		return remote.host
 	}
 
 	return ""
@@ -662,6 +895,8 @@ func (r *Runner) setFolders(ctx context.Context, raw json.RawMessage) (cloud.Ack
 	}
 
 	r.state.Folders = kept
+	r.folders.Store(int64(len(kept)))
+
 	if err := r.state.Save(); err != nil {
 		return cloud.AckFailed, "the worker could not save its state", nil
 	}
@@ -855,15 +1090,6 @@ func (r *Runner) backoff(ctx context.Context, failures int, what string, err err
 // fatal reports whether err ends the poll loop rather than one command.
 func fatal(ctx context.Context, err error) bool {
 	return ctx.Err() != nil || errors.Is(err, cloud.ErrUnpaired)
-}
-
-// quiet turns the error of a cancelled ctx into the clean stop it is.
-func quiet(ctx context.Context, err error) error {
-	if ctx.Err() != nil {
-		return nil
-	}
-
-	return err
 }
 
 // decodePayload decodes a command payload; an absent one leaves v zero.

@@ -1,0 +1,7 @@
+{
+  "endpoint": "DELETE /api/v1/worker",
+  "auth": "worker token (Authorization: Bearer)",
+  "request": null,
+  "status": 204,
+  "response": null
+}

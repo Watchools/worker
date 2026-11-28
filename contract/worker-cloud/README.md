@@ -18,6 +18,7 @@ Base: `{api}/api/v1/worker`. Auth `worker` is the worker token (`Authorization: 
 | `PUT /tree` | worker | `{roots:[{path, dirs:[string]}]}` (at most 16 roots, 2000 dirs in total) | 204 | 404 or 405 from a cloud that predates it: the worker stops sending the tree for the rest of the process |
 | `POST /commands/{id}/ack` | worker | `{status: done \| failed \| unsupported, detail?}` | 204 | |
 | `POST /index` | worker | `{folder_id, scan_id, items:[{path_hash, rel_path, size, mtime, duration?, container?, video_codec?, audio_codecs?, width?, height?}] (at most 500), done}` | 200 `{items:[{path_hash, id, revision}]}` | |
+| `DELETE /` | worker | | 204, no body; the worker is deleted as by the app's `DELETE /workers/{worker}` (tokens, folders, items, commands and its tunnel go with it) | 401 when the token is unknown (worker already unpaired) |
 
 Notes:
 
