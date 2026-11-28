@@ -305,10 +305,152 @@ func TestParseFactsReadsFfprobeJSON(t *testing.T) {
 		AudioCodecs: []string{"eac3", "aac"},
 		Width:       1920,
 		Height:      800,
+		VideoRange:  RangeSDR,
+		AudioStreams: []AudioStream{
+			{Index: 1, Codec: "eac3"},
+			{Index: 2, Codec: "aac"},
+		},
+		SubtitleStreams: []SubtitleStream{
+			{Index: 3, Codec: "subrip"},
+		},
 	}
 
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %+v, want %+v", got, want)
+	}
+}
+
+// hdr10MKV is ffprobe 9.1's answer to the worker's query for an HDR10 HEVC
+// MKV with two audio streams and one subtitle. ffmpeg has no PGS encoder, so
+// the file carried SubRip and its codec_name was edited to hdmv_pgs_subtitle.
+const hdr10MKV = `{
+	"streams": [
+		{
+			"index": 0, "codec_name": "hevc", "profile": "Main 10", "codec_type": "video",
+			"width": 3840, "height": 2160, "pix_fmt": "yuv420p10le", "color_transfer": "smpte2084",
+			"r_frame_rate": "24000/1001", "avg_frame_rate": "24000/1001",
+			"disposition": {"default": 0, "forced": 0}, "tags": {}
+		},
+		{
+			"index": 1, "codec_name": "eac3", "codec_type": "audio", "channels": 6,
+			"r_frame_rate": "0/0", "avg_frame_rate": "0/0",
+			"disposition": {"default": 1, "forced": 0}, "tags": {"language": "eng"}
+		},
+		{
+			"index": 2, "codec_name": "aac", "profile": "LC", "codec_type": "audio", "channels": 2,
+			"r_frame_rate": "0/0", "avg_frame_rate": "0/0",
+			"disposition": {"default": 0, "forced": 0}, "tags": {"language": "tur"}
+		},
+		{
+			"index": 3, "codec_name": "hdmv_pgs_subtitle", "codec_type": "subtitle",
+			"r_frame_rate": "0/0", "avg_frame_rate": "0/0",
+			"disposition": {"default": 0, "forced": 1}, "tags": {"language": "eng"}
+		}
+	],
+	"format": {"format_name": "matroska,webm", "duration": "1.023000", "bit_rate": "15224735"}
+}`
+
+func TestParseFactsReadsAnHDR10MKV(t *testing.T) {
+	got, err := parseFacts([]byte(hdr10MKV))
+	if err != nil {
+		t.Fatalf("parseFacts: %v", err)
+	}
+
+	want := &Facts{
+		Duration:     1.023,
+		Container:    "matroska,webm",
+		VideoCodec:   "hevc",
+		AudioCodecs:  []string{"eac3", "aac"},
+		Width:        3840,
+		Height:       2160,
+		Bitrate:      15224735,
+		VideoProfile: "Main 10",
+		BitDepth:     10,
+		VideoRange:   RangeHDR10,
+		FrameRate:    23.976,
+		AudioStreams: []AudioStream{
+			{Index: 1, Codec: "eac3", Channels: 6, Language: "eng", Default: true},
+			{Index: 2, Codec: "aac", Channels: 2, Language: "tur"},
+		},
+		SubtitleStreams: []SubtitleStream{
+			{Index: 3, Codec: "hdmv_pgs_subtitle", Language: "eng", Forced: true},
+		},
+	}
+
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %+v, want %+v", got, want)
+	}
+}
+
+func TestParseFactsReadsTheVideoRange(t *testing.T) {
+	cases := map[string]VideoRange{
+		`{"index": 0, "codec_type": "video", "color_transfer": "arib-std-b67"}`: RangeHLG,
+		`{"index": 0, "codec_type": "video", "color_transfer": "smpte2084",
+			"side_data_list": [{"side_data_type": "DOVI configuration record"}]}`: RangeDV,
+		`{"index": 0, "codec_type": "video", "color_transfer": "bt709",
+			"side_data_list": [{"side_data_type": "Display Matrix"}]}`: RangeSDR,
+		`{"index": 0, "codec_type": "audio"}`: "",
+	}
+
+	for stream, want := range cases {
+		got, err := parseFacts([]byte(`{"streams": [` + stream + `], "format": {}}`))
+		if err != nil {
+			t.Fatalf("parseFacts(%s): %v", stream, err)
+		}
+
+		if got.VideoRange != want {
+			t.Errorf("range of %s = %q, want %q", stream, got.VideoRange, want)
+		}
+	}
+}
+
+func TestBitDepthReadsThePixelFormat(t *testing.T) {
+	cases := map[string]int{
+		"yuv420p":     8,
+		"yuvj420p":    8,
+		"nv12":        8,
+		"yuv420p10le": 10,
+		"p010le":      10,
+		"yuv422p10be": 10,
+		"yuv444p12le": 12,
+		"":            0,
+	}
+
+	for pixFmt, want := range cases {
+		if got := bitDepth(pixFmt); got != want {
+			t.Errorf("bitDepth(%q) = %d, want %d", pixFmt, got, want)
+		}
+	}
+}
+
+func TestParseFactsReadsTheFrameRate(t *testing.T) {
+	cases := map[string]float64{
+		`"avg_frame_rate": "25/1", "r_frame_rate": "50/1"`:      25,
+		`"avg_frame_rate": "0/0", "r_frame_rate": "30000/1001"`: 29.97,
+		`"avg_frame_rate": "0/0", "r_frame_rate": "0/0"`:        0,
+	}
+
+	for rates, want := range cases {
+		got, err := parseFacts([]byte(`{"streams": [{"codec_type": "video", ` + rates + `}], "format": {}}`))
+		if err != nil {
+			t.Fatalf("parseFacts(%s): %v", rates, err)
+		}
+
+		if got.FrameRate != want {
+			t.Errorf("frame rate of %s = %v, want %v", rates, got.FrameRate, want)
+		}
+	}
+}
+
+func TestParseFactsDropsAnUndefinedLanguage(t *testing.T) {
+	got, err := parseFacts([]byte(`{"streams": [{"index": 1, "codec_type": "audio", "codec_name": "aac",
+		"tags": {"language": "und"}}], "format": {}}`))
+	if err != nil {
+		t.Fatalf("parseFacts: %v", err)
+	}
+
+	if got.AudioStreams[0].Language != "" {
+		t.Fatalf("language = %q, want empty for und", got.AudioStreams[0].Language)
 	}
 }
 
@@ -355,6 +497,14 @@ func TestFFProbeReadsARealMP4(t *testing.T) {
 
 	if !reflect.DeepEqual(facts.AudioCodecs, []string{"aac"}) {
 		t.Fatalf("audio codecs = %v", facts.AudioCodecs)
+	}
+
+	if facts.FrameRate != 10 || facts.BitDepth != 8 || facts.VideoRange != RangeSDR || facts.Bitrate <= 0 {
+		t.Fatalf("extended video facts wrong: %+v", facts)
+	}
+
+	if len(facts.AudioStreams) != 1 || facts.AudioStreams[0].Index != 1 || facts.AudioStreams[0].Channels != 1 {
+		t.Fatalf("audio streams = %+v", facts.AudioStreams)
 	}
 
 	t.Logf("QA: duration=%.3f container=%s video=%s %dx%d audio=%v",
@@ -601,6 +751,7 @@ func TestIndexPutLookupRemove(t *testing.T) {
 		RawRel:    "Heat.mkv",
 		Size:      100,
 		Duration:  7.5,
+		Facts:     &Facts{Duration: 7.5},
 		Subtitles: []Sidecar{{RawRel: "Heat.tr.srt", Language: "tr", Title: "SRT"}},
 	}
 
@@ -608,8 +759,8 @@ func TestIndexPutLookupRemove(t *testing.T) {
 		t.Fatalf("Lookup(4, aa) = %+v, %v; want %+v", got, ok, want)
 	}
 
-	if got, _ := index.Lookup("4", "bb"); got.Duration != 0 {
-		t.Fatalf("unknown facts must give a zero duration, got %v", got.Duration)
+	if got, _ := index.Lookup("4", "bb"); got.Duration != 0 || got.Facts != nil {
+		t.Fatalf("unknown facts must give a zero duration and nil Facts, got %+v", got)
 	}
 
 	if _, ok := index.Lookup("4", "zz"); ok {

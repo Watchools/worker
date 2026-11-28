@@ -26,6 +26,7 @@ import (
 	"github.com/watchools/worker/internal/cloud"
 	"github.com/watchools/worker/internal/scan"
 	"github.com/watchools/worker/internal/state"
+	"github.com/watchools/worker/internal/version"
 )
 
 var uuidPattern = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
@@ -948,7 +949,7 @@ func TestUnpairOverTheAdminSocketLeavesTheWorkerDormantUntilPair(t *testing.T) {
 	client := h.adminClient()
 
 	status, err := client.Status(ctx)
-	if err != nil || status.Phase != "paired" || status.Name != "Test Mac" || status.Protocol != 1 ||
+	if err != nil || status.Phase != "paired" || status.Name != "Test Mac" || status.Protocol != version.Protocol ||
 		fmt.Sprint(status.Roots) != fmt.Sprint([]string{root}) || status.Remote.State != admin.RemoteOff ||
 		fmt.Sprint(status.LAN) != fmt.Sprintf("[http://127.0.0.1:%d]", h.port) {
 		t.Fatalf("status = %+v, %v", status, err)

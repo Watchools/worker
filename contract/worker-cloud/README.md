@@ -1,4 +1,4 @@
-# Worker contract v1 (protocol 1)
+# Worker contract v1 (protocol 2)
 
 Canonical spec shared by the worker, the backend and the app. The backend keeps copies of the JSON files in
 `backend/tests/Fixtures/worker/`. Each `*.json` file here is one example exchange:
@@ -17,7 +17,7 @@ Base: `{api}/api/v1/worker`. Auth `worker` is the worker token (`Authorization: 
 | `POST /poll` | worker | `{protocol, version, endpoints:[{transport:"lan"\|"remote", url}], capability?, listen_port?}` | 200 `{commands:[{id, type, payload}], cloud_keys, server_time, poll_after 10, tunnel?:{token, hostname}, remote_access?:bool}` | 426 as above; 401 when the token is unknown (worker unpaired) |
 | `PUT /tree` | worker | `{roots:[{path, dirs:[string]}]}` (at most 16 roots, 2000 dirs in total) | 204 | 404 or 405 from a cloud that predates it: the worker stops sending the tree for the rest of the process |
 | `POST /commands/{id}/ack` | worker | `{status: done \| failed \| unsupported, detail?}` | 204 | |
-| `POST /index` | worker | `{folder_id, scan_id, items:[{path_hash, rel_path, size, mtime, duration?, container?, video_codec?, audio_codecs?, width?, height?}] (at most 500), done}` | 200 `{items:[{path_hash, id, revision}]}` | |
+| `POST /index` | worker | `{folder_id, scan_id, items:[{path_hash, rel_path, size, mtime, duration?, container?, video_codec?, audio_codecs?, width?, height?, bitrate?, video_profile?, bit_depth?, video_range?, frame_rate?, audio_streams?, subtitle_streams?}] (at most 500), done}` | 200 `{items:[{path_hash, id, revision}]}` | |
 | `DELETE /` | worker | | 204, no body; the worker is deleted as by the app's `DELETE /workers/{worker}` (tokens, folders, items, commands and its tunnel go with it) | 401 when the token is unknown (worker already unpaired) |
 
 Notes:
@@ -33,6 +33,21 @@ Notes:
 - `/index` upserts by `(folder_id, path_hash)`: a new row gets the next bigint id, a size or mtime change bumps
   `revision`, a reappearing tombstoned row clears `tombstoned_at` and keeps its id. `done: true` tombstones the
   folder's rows not seen in `scan_id` and stamps the folder's `last_scan_at`.
+- `/index` media facts (protocol 2) come from ffprobe and each is omitted when unknown: `bitrate` bits per second
+  of the whole file; `video_profile` ffprobe's profile name (e.g. `Main 10`); `bit_depth` from the pixel format;
+  `video_range` one of `sdr`, `hdr10` (transfer `smpte2084`), `hlg` (`arib-std-b67`), `dv` (Dolby Vision
+  configuration side data, whatever the transfer); `frame_rate` frames per second to three decimals;
+  `audio_streams` `[{index, codec, channels, language?, default}]` and `subtitle_streams`
+  `[{index, codec, language?, forced, default}]` (embedded streams only, sidecars are never uploaded). `index` is
+  ffprobe's stream index in the file, the number a stream grant names; `language` is the stream's tag, omitted when
+  absent or `und`. The video fields describe the first video stream.
+- `/poll` `capability` (protocol 2; `null` or absent from an older worker): `{os, arch, cpus,
+  encoders:[{name, codec, hw, fps_1080p}], hash_mbps, depth}`, measured once at worker start. `encoders` lists only
+  the encoders that passed a test encode (120 frames of `testsrc2` at 1920x1080, 30 fps, to `-f null`, 20 s
+  timeout) among `h264_`/`hevc_` + `videotoolbox`, `qsv`, `vaapi`, `nvenc`, `v4l2m2m`, and `libx264`, hardware
+  first; `[]` without ffmpeg. `codec` is `h264` or `hevc`, `hw` false only for `libx264`, `fps_1080p` the test
+  encode's frames per second (ffmpeg's progress figure, or frames over wall time for a run under one second).
+  `hash_mbps` is one core's sha256 throughput in MB/s; `depth` is `short`.
 - `/poll` `listen_port` (int 1 to 65535, optional) is the port the worker's LAN server actually bound, which a
   tunnel's ingress points at.
 - `/poll` endpoint transports: `lan` is `http://<private IPv4>:<port>` (or the `--advertise` value); `remote` is
@@ -162,5 +177,4 @@ while unpaired). The device code, worker token, tunnel token and worker id never
 Ids: worker, folder and command ids are UUID strings (the backend uses uuid keys); item ids are integers
 (stable bigint sequence); `jti` and `scan_id` are UUID strings. `container` is ffprobe's first `format_name`
 token (for example `matroska`, `mov`). `size` bytes; `mtime` unix seconds; `duration` seconds (number); `server_time` unix seconds; `last_seen_at`,
-`last_scan_at`, `expires_at` ISO 8601 UTC strings; `capability` an opaque JSON object or `null` (shape not
-defined in v1).
+`last_scan_at`, `expires_at` ISO 8601 UTC strings; `capability` the object described under `/poll`, or `null`.

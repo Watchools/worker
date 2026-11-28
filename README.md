@@ -52,6 +52,15 @@ docker compose -f deploy/docker/compose.yaml up -d    # serves ./media next to t
 
 Put overrides in `deploy/docker/.env`: `MEDIA_DIR` (host folder mounted read-only at `/media`), `WATCHOOLS_WORKER_ROOTS` (container paths, `:` separated, default `/media`) and `WATCHOOLS_CLOUD`. The container runs as a non-root user; media must be world-readable.
 
+### Hardware acceleration
+
+When a file needs a video transcode, the worker uses a hardware encoder only if one passes a test encode at startup; without one it remuxes and converts audio, and falls back to software video at a lower session cap.
+
+- **Docker (Linux host with an Intel or AMD GPU):** pass the render device and join the host's render group. With `docker run` add `--device /dev/dri:/dev/dri --group-add "$(getent group render | cut -d: -f3)"`; in `deploy/docker/compose.yaml` uncomment `devices` and `group_add` and put the group id there. The amd64 image carries the Intel iHD driver (QuickSync and VAAPI) and Mesa's VAAPI drivers; the arm64 image carries Mesa's only.
+- **Linux service:** `install` writes the `render` and `video` groups (those that exist on the host) into the unit as supplementary groups, so `/dev/dri` is readable with no extra step. The host needs its GPU's VA-API driver (`intel-media-va-driver` or `mesa-va-drivers`) and an ffmpeg built with VAAPI.
+- **macOS:** VideoToolbox is built into the system and ffmpeg's `h264_videotoolbox` uses it; there is nothing to configure.
+- **Raspberry Pi and other small boards:** remux and audio conversion only. A video transcode is not offered unless an encoder passes the test.
+
 ### Windows
 
 In PowerShell opened as Administrator:

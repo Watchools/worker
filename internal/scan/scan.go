@@ -188,6 +188,9 @@ type Entry struct {
 	Size   int64
 	// Duration is in seconds, 0 when unknown.
 	Duration float64
+	// Facts is the item's probe result, shared with the scan and read-only;
+	// nil when unknown.
+	Facts *Facts
 	// Subtitles are the video's sidecars; a session serves them by position.
 	Subtitles []Sidecar
 }
@@ -220,6 +223,7 @@ func (i *Index) Put(folderID, root string, items []Item) {
 			Root:      root,
 			RawRel:    item.RawRel,
 			Size:      item.Size,
+			Facts:     item.Facts,
 			Subtitles: item.Subtitles,
 		}
 		if item.Facts != nil {

@@ -2,7 +2,7 @@
   "endpoint": "POST /api/v1/worker/poll",
   "auth": "worker token (Authorization: Bearer)",
   "request": {
-    "protocol": 1,
+    "protocol": 2,
     "version": "0.1.0",
     "endpoints": [
       {
@@ -10,7 +10,33 @@
         "url": "http://192.168.1.20:8737"
       }
     ],
-    "capability": null,
+    "capability": {
+      "os": "darwin",
+      "arch": "arm64",
+      "cpus": 8,
+      "encoders": [
+        {
+          "name": "h264_videotoolbox",
+          "codec": "h264",
+          "hw": true,
+          "fps_1080p": 143.2
+        },
+        {
+          "name": "hevc_videotoolbox",
+          "codec": "hevc",
+          "hw": true,
+          "fps_1080p": 121.5
+        },
+        {
+          "name": "libx264",
+          "codec": "h264",
+          "hw": false,
+          "fps_1080p": 77
+        }
+      ],
+      "hash_mbps": 512.5,
+      "depth": "short"
+    },
     "listen_port": 8737
   },
   "status": 200,

@@ -1,4 +1,4 @@
-// Package cloud is the worker's side of the worker-cloud contract v1: pairing
+// Package cloud is the worker's side of the worker-cloud contract: pairing
 // by device code, the poll, command acks and index uploads.
 package cloud
 
@@ -208,6 +208,15 @@ type indexItem struct {
 	AudioCodecs []string `json:"audio_codecs,omitempty"`
 	Width       int      `json:"width,omitempty"`
 	Height      int      `json:"height,omitempty"`
+
+	// Bitrate is in bits per second.
+	Bitrate         int64                 `json:"bitrate,omitempty"`
+	VideoProfile    string                `json:"video_profile,omitempty"`
+	BitDepth        int                   `json:"bit_depth,omitempty"`
+	VideoRange      scan.VideoRange       `json:"video_range,omitempty"`
+	FrameRate       float64               `json:"frame_rate,omitempty"`
+	AudioStreams    []scan.AudioStream    `json:"audio_streams,omitempty"`
+	SubtitleStreams []scan.SubtitleStream `json:"subtitle_streams,omitempty"`
 }
 
 // Client calls the worker routes of the cloud. It is safe for concurrent use
@@ -414,6 +423,13 @@ func wireItems(items []scan.Item) []indexItem {
 			entry.AudioCodecs = facts.AudioCodecs
 			entry.Width = facts.Width
 			entry.Height = facts.Height
+			entry.Bitrate = facts.Bitrate
+			entry.VideoProfile = facts.VideoProfile
+			entry.BitDepth = facts.BitDepth
+			entry.VideoRange = facts.VideoRange
+			entry.FrameRate = facts.FrameRate
+			entry.AudioStreams = facts.AudioStreams
+			entry.SubtitleStreams = facts.SubtitleStreams
 		}
 
 		wire = append(wire, entry)
