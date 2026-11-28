@@ -96,7 +96,7 @@ func (c *cli) doctor(args []string) int {
 
 	for _, root := range roots {
 		if err := readable(root); err != nil {
-			line("FAIL", "root %s: %v", root, err)
+			line("FAIL", "root %s: %v%s", root, err, c.unreadableHint())
 
 			continue
 		}
@@ -109,6 +109,18 @@ func (c *cli) doctor(args []string) int {
 	}
 
 	return exitOK
+}
+
+// unreadableHint is what to check of a root doctor could not read. On
+// Windows the service reaches a UNC share as the computer account, never as
+// the person who typed the path.
+func (c *cli) unreadableHint() string {
+	if c.goos != "windows" {
+		return ""
+	}
+
+	return "; if it is a UNC share, the share and its folders must grant the computer account " +
+		`(<DOMAIN or WORKGROUP>\<PC name>$) or Everyone read access`
 }
 
 func (c *cli) installedSettings() (service.Settings, error) {

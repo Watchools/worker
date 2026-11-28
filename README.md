@@ -67,9 +67,11 @@ The script downloads `watchools-worker-windows-amd64.exe` from the release, chec
 & ([scriptblock]::Create((irm https://watchools.com/worker/install.ps1))) -Uninstall    # add -Purge to delete the state
 ```
 
-The parameters are `-Root` (repeatable as a list), `-Cloud`, `-Name`, `-Version`, `-Yes`, `-DryRun`, `-Uninstall` and `-Purge`. Windows has no default media folder, so a fresh install needs `-Root`. A root is a local path (`D:\Media`) or a UNC path (`\\nas\media`): the service runs as `NT SERVICE\WatchoolsWorker` and does not see the drive letters a user mapped, so the installer refuses them. The binary goes to `%ProgramFiles%\Watchools Worker`, the state and `worker.log` to `%ProgramData%\Watchools Worker`.
+The parameters are `-Root` (repeatable as a list), `-Cloud`, `-Name`, `-Version`, `-Yes`, `-DryRun`, `-Uninstall` and `-Purge`. Windows has no default media folder, so a fresh install without `-Root` asks for one (with `-Yes` it stops and asks for `-Root` instead). A root is a local path (`D:\Media`) or a UNC path (`\\nas\media`): the service runs as `NT SERVICE\WatchoolsWorker` and does not see the drive letters a user mapped, so the installer refuses them. The binary goes to `%ProgramFiles%\Watchools Worker`, which the installer adds to the machine `PATH` (open a new terminal to use `watchools-worker`), and the state and `worker.log` to `%ProgramData%\Watchools Worker`, which only SYSTEM, Administrators and the service can open.
 
-`ffprobe` comes with FFmpeg, which the worker needs for codec details (and for transcoding later): `winget install Gyan.FFmpeg`.
+A share is read as the computer account, not as you: a service under `NT SERVICE\...` reaches the network as `<DOMAIN or WORKGROUP>\<PC name>$`. The share and its folders must grant that account (or `Everyone`) read access; a NAS that only knows user logins cannot do that, so copy the media to a local disk or use a share open to guests. `watchools-worker doctor` names each root that it cannot read.
+
+`ffprobe` comes with FFmpeg, which the worker needs for codec details (and for transcoding later). Install it for the whole machine, so the service finds it on the machine `PATH`: `winget install --scope machine Gyan.FFmpeg`. The installer warns when `ffmpeg` or `ffprobe` is missing there; the service sees a `PATH` change after Windows restarts.
 
 ## Pairing
 
@@ -82,7 +84,7 @@ The parameters are `-Root` (repeatable as a list), `-Cloud`, `-Name`, `-Version`
 
 ## Managing the worker
 
-The installed binary manages its own service (`watchools-worker` is on `PATH` on Linux; on macOS it is `~/.watchools-worker/bin/watchools-worker`, on Windows `%ProgramFiles%\Watchools Worker\watchools-worker.exe`). On Linux the commands that change something need root: run them with `sudo`. On Windows run them from an Administrator terminal.
+The installed binary manages its own service, and the installer puts it on `PATH`: on Linux it is `/usr/local/bin/watchools-worker`; on macOS the binary is `~/.watchools-worker/bin/watchools-worker` and the installer links it from `/usr/local/bin` when that folder exists and is writable, else it prints the `export PATH=...` line to add to your shell profile; on Windows `%ProgramFiles%\Watchools Worker` joins the machine `PATH` (a terminal opened before the install does not see it). `uninstall` removes the link and the `PATH` entry. On Linux the commands that change something need root: run them with `sudo`. On Windows run them from an Administrator terminal.
 
 | Command | What it does |
 | --- | --- |

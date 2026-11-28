@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"os"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
@@ -22,11 +24,13 @@ type fakeFile struct {
 // fakeRunner records every command and file operation in order and keeps
 // files in memory, so no test touches launchctl, systemctl or /etc.
 type fakeRunner struct {
-	calls    []string
-	files    map[string]fakeFile
-	dirs     map[string]bool
-	exits    map[string]int
-	outputs  map[string]string
+	calls   []string
+	files   map[string]fakeFile
+	dirs    map[string]bool
+	exits   map[string]int
+	outputs map[string]string
+	// links maps a symlink to its target.
+	links    map[string]string
 	writeErr error
 }
 
@@ -36,7 +40,28 @@ func newFakeRunner() *fakeRunner {
 		dirs:    map[string]bool{},
 		exits:   map[string]int{},
 		outputs: map[string]string{},
+		links:   map[string]string{},
 	}
+}
+
+func (f *fakeRunner) Symlink(target, link string) error {
+	f.calls = append(f.calls, "symlink "+target+" "+link)
+	f.links[link] = target
+
+	return nil
+}
+
+// Readlink answers as os.Readlink does: a plain file is no link.
+func (f *fakeRunner) Readlink(path string) (string, error) {
+	if target, ok := f.links[path]; ok {
+		return target, nil
+	}
+
+	if _, ok := f.files[path]; ok {
+		return "", &fs.PathError{Op: "readlink", Path: path, Err: errors.New("invalid argument")}
+	}
+
+	return "", &fs.PathError{Op: "readlink", Path: path, Err: fs.ErrNotExist}
 }
 
 func (f *fakeRunner) Run(_ context.Context, name string, args ...string) (Result, error) {
@@ -96,6 +121,7 @@ func (f *fakeRunner) RemoveAll(path string) error {
 	f.calls = append(f.calls, "remove "+path)
 	delete(f.files, path)
 	delete(f.dirs, path)
+	delete(f.links, path)
 
 	return nil
 }
@@ -142,6 +168,268 @@ func darwinHost() host {
 		hasTool: func(string) bool {
 			return true
 		},
+		writable: func(string) bool {
+			return false
+		},
+	}
+}
+
+const (
+	darwinLink       = "/usr/local/bin/watchools-worker"
+	darwinBinary     = "/Users/owner/.watchools-worker/bin/watchools-worker"
+	darwinPlistPath  = "/Users/owner/Library/LaunchAgents/com.watchools.worker.plist"
+	darwinNoAgentRun = "launchctl print gui/501/com.watchools.worker"
+)
+
+func TestDarwinInstallLinksTheBinaryIntoUsrLocalBin(t *testing.T) {
+	runner := newFakeRunner()
+	runner.exits[darwinNoAgentRun] = 113
+
+	h := darwinHost()
+	h.writable = func(dir string) bool {
+		return dir == "/usr/local/bin"
+	}
+
+	var log strings.Builder
+	if err := newLaunchd(runner, h).Install(context.Background(), Settings{}, &log); err != nil {
+		t.Fatalf("Install: %v", err)
+	}
+
+	link := runner.index("symlink " + darwinBinary + " " + darwinLink)
+	copied := runner.index("copy /tmp/download/watchools-worker " + darwinBinary + " 0755")
+
+	if link < 0 || link < copied {
+		t.Errorf("no link after the copy:\n%s", strings.Join(runner.calls, "\n"))
+	}
+
+	if strings.Contains(log.String(), "export PATH") {
+		t.Errorf("a linked install printed the PATH hint:\n%s", log.String())
+	}
+}
+
+func TestDarwinInstallWithoutAWritableUsrLocalBinPrintsThePathHint(t *testing.T) {
+	runner := newFakeRunner()
+	runner.exits[darwinNoAgentRun] = 113
+
+	var log strings.Builder
+	if err := newLaunchd(runner, darwinHost()).Install(context.Background(), Settings{}, &log); err != nil {
+		t.Fatalf("Install: %v", err)
+	}
+
+	for _, call := range runner.calls {
+		if strings.HasPrefix(call, "symlink") {
+			t.Errorf("unexpected %q", call)
+		}
+	}
+
+	if !strings.Contains(log.String(), `export PATH="$HOME/.watchools-worker/bin:$PATH"`) {
+		t.Errorf("log has no PATH hint:\n%s", log.String())
+	}
+}
+
+func TestDarwinInstallLeavesAForeignUsrLocalBinEntryAlone(t *testing.T) {
+	runner := newFakeRunner()
+	runner.exits[darwinNoAgentRun] = 113
+	runner.files[darwinLink] = fakeFile{data: "someone else's binary"}
+
+	h := darwinHost()
+	h.writable = func(string) bool {
+		return true
+	}
+
+	var log strings.Builder
+	if err := newLaunchd(runner, h).Install(context.Background(), Settings{}, &log); err != nil {
+		t.Fatalf("Install: %v", err)
+	}
+
+	for _, call := range runner.calls {
+		if strings.HasPrefix(call, "symlink") || call == "remove "+darwinLink {
+			t.Errorf("unexpected %q", call)
+		}
+	}
+
+	if !strings.Contains(log.String(), "export PATH") {
+		t.Errorf("log has no PATH hint:\n%s", log.String())
+	}
+}
+
+func TestDarwinUninstallRemovesOnlyItsOwnLink(t *testing.T) {
+	runner := newFakeRunner()
+	runner.exits[darwinNoAgentRun] = 113
+	runner.links[darwinLink] = darwinBinary
+
+	if err := newLaunchd(runner, darwinHost()).Uninstall(context.Background(), false); err != nil {
+		t.Fatalf("Uninstall: %v", err)
+	}
+
+	if runner.index("remove "+darwinLink) < 0 {
+		t.Errorf("our link was kept:\n%s", strings.Join(runner.calls, "\n"))
+	}
+
+	runner = newFakeRunner()
+	runner.exits[darwinNoAgentRun] = 113
+	runner.links[darwinLink] = "/opt/homebrew/Cellar/watchools-worker/bin/watchools-worker"
+
+	if err := newLaunchd(runner, darwinHost()).Uninstall(context.Background(), false); err != nil {
+		t.Fatalf("Uninstall: %v", err)
+	}
+
+	if runner.index("remove "+darwinLink) >= 0 {
+		t.Errorf("a foreign link was removed:\n%s", strings.Join(runner.calls, "\n"))
+	}
+}
+
+// ownersPlist is an installed agent the owner edited by hand: a remote URL
+// flag and a tunnel token in the environment.
+func ownersPlist(paths darwinPaths) string {
+	return renderPlist(paths, sampleSettings(), agentExtras{
+		args: []string{
+			"--remote-url",
+			"https://media.example.com",
+			"--advertise",
+			"192.168.1.5:8737",
+		},
+		env: []envVar{
+			{key: "WATCHOOLS_WORKER_TUNNEL_TOKEN", value: "invented-token"},
+		},
+	})
+}
+
+func assertOwnersAdditionsKept(t *testing.T, plist string) {
+	t.Helper()
+
+	agent, err := parsePlist([]byte(plist))
+	if err != nil {
+		t.Fatalf("parsePlist: %v", err)
+	}
+
+	if extra := extraRunArgs(agent.args[1:]); !slices.Equal(extra, []string{
+		"--remote-url",
+		"https://media.example.com",
+		"--advertise",
+		"192.168.1.5:8737",
+	}) {
+		t.Errorf("extra flags = %q", extra)
+	}
+
+	if !slices.Contains(agent.env, envVar{key: "WATCHOOLS_WORKER_TUNNEL_TOKEN", value: "invented-token"}) {
+		t.Errorf("the tunnel token was dropped: %+v", agent.env)
+	}
+
+	if !slices.Contains(agent.env, envVar{key: "PATH", value: agentPath}) {
+		t.Errorf("PATH was dropped: %+v", agent.env)
+	}
+}
+
+func TestDarwinInstallKeepsTheOwnersFlagsAndEnvironmentAndMasksThemInThePlan(t *testing.T) {
+	runner := newFakeRunner()
+	service := newLaunchd(runner, darwinHost())
+	runner.files[darwinPlistPath] = fakeFile{data: ownersPlist(service.paths)}
+
+	plan, err := service.Plan(context.Background(), Settings{})
+	if err != nil {
+		t.Fatalf("Plan: %v", err)
+	}
+
+	if strings.Contains(plan, "invented-token") {
+		t.Errorf("Plan printed the tunnel token:\n%s", plan)
+	}
+
+	if !strings.Contains(plan, "WATCHOOLS_WORKER_TUNNEL_TOKEN") || !strings.Contains(plan, "--remote-url") {
+		t.Errorf("Plan hides what it keeps:\n%s", plan)
+	}
+
+	runner.exits[darwinNoAgentRun] = 113
+
+	if err := service.Install(context.Background(), Settings{Name: "Den"}, io.Discard); err != nil {
+		t.Fatalf("Install: %v", err)
+	}
+
+	assertOwnersAdditionsKept(t, runner.files[darwinPlistPath].data)
+}
+
+func TestDarwinWriteSettingsKeepsTheOwnersFlagsAndEnvironment(t *testing.T) {
+	runner := newFakeRunner()
+	runner.exits[darwinNoAgentRun] = 113
+	service := newLaunchd(runner, darwinHost())
+	runner.files[darwinPlistPath] = fakeFile{data: ownersPlist(service.paths)}
+
+	settings := sampleSettings()
+	settings.Name = "Den"
+
+	if err := service.WriteSettings(context.Background(), settings); err != nil {
+		t.Fatalf("WriteSettings: %v", err)
+	}
+
+	assertOwnersAdditionsKept(t, runner.files[darwinPlistPath].data)
+
+	got, err := service.ReadSettings(context.Background())
+	if err != nil {
+		t.Fatalf("ReadSettings: %v", err)
+	}
+
+	if got.Name != "Den" {
+		t.Errorf("Name = %q, want Den", got.Name)
+	}
+}
+
+func TestBinaryIsTheInstalledProgram(t *testing.T) {
+	ctx := context.Background()
+
+	runner := newFakeRunner()
+	darwin := newLaunchd(runner, darwinHost())
+
+	if _, err := darwin.Binary(ctx); !errors.Is(err, ErrNotInstalled) {
+		t.Errorf("darwin Binary without a plist = %v, want ErrNotInstalled", err)
+	}
+
+	runner.files[darwinPlistPath] = fakeFile{data: renderPlist(darwin.paths, sampleSettings(), agentExtras{})}
+
+	if got, err := darwin.Binary(ctx); err != nil || got != darwinBinary {
+		t.Errorf("darwin Binary = %q, %v, want %q", got, err, darwinBinary)
+	}
+
+	runner = newFakeRunner()
+	linux := newSystemd(runner, linuxHost())
+
+	if _, err := linux.Binary(ctx); !errors.Is(err, ErrNotInstalled) {
+		t.Errorf("linux Binary without a binary = %v, want ErrNotInstalled", err)
+	}
+
+	runner.files[linuxBinary] = fakeFile{data: "binary"}
+
+	if got, err := linux.Binary(ctx); err != nil || got != linuxBinary {
+		t.Errorf("linux Binary = %q, %v, want %q", got, err, linuxBinary)
+	}
+}
+
+func TestResolveRootFollowsASymlinkedDirectory(t *testing.T) {
+	real := t.TempDir()
+
+	alias := filepath.Join(t.TempDir(), "alias")
+	if err := os.Symlink(real, alias); err != nil {
+		t.Fatal(err)
+	}
+
+	want, err := filepath.EvalSymlinks(real)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, path := range []string{
+		alias,
+		real,
+		alias + "/",
+	} {
+		got, err := ResolveRoot(path)
+		if err != nil || got != want {
+			t.Errorf("ResolveRoot(%q) = %q, %v, want %q", path, got, err, want)
+		}
+	}
+
+	missing := filepath.Join(real, "not-yet")
+	if got, err := ResolveRoot(missing); err != nil || got != missing {
+		t.Errorf("ResolveRoot(%q) = %q, %v, want it as given", missing, got, err)
 	}
 }
 
@@ -557,7 +845,7 @@ func TestDarwinWriteSettingsRewritesThePlistAndReloads(t *testing.T) {
 	runner.exits["launchctl print gui/501/com.watchools.worker"] = 113
 	service := newLaunchd(runner, darwinHost())
 	plist := "/Users/owner/Library/LaunchAgents/com.watchools.worker.plist"
-	runner.files[plist] = fakeFile{data: renderPlist(service.paths, Settings{Cloud: DefaultCloud})}
+	runner.files[plist] = fakeFile{data: renderPlist(service.paths, Settings{Cloud: DefaultCloud}, agentExtras{})}
 
 	settings := sampleSettings()
 	settings.RescanInterval = 0

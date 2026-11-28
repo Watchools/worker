@@ -7,8 +7,12 @@ import (
 	"fmt"
 	"io"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
+	"unicode"
+
+	"github.com/watchools/worker/internal/admin"
 )
 
 const (
@@ -34,7 +38,7 @@ const (
 	linuxAdminSocket = "/run/watchools-worker/admin.sock"
 	linuxDefaultRoot = "/srv/media"
 
-	windowsServiceName = "WatchoolsWorker"
+	windowsServiceName = admin.WindowsServiceName
 	windowsAccount     = `NT SERVICE\` + windowsServiceName
 	windowsDirName     = "Watchools Worker"
 
@@ -42,7 +46,38 @@ const (
 	envRoots  = "WATCHOOLS_WORKER_ROOTS"
 	envName   = "WATCHOOLS_WORKER_NAME"
 	envRescan = "WATCHOOLS_WORKER_RESCAN_INTERVAL"
+
+	// darwinLinkDir is where the macOS install links the binary, so a shell
+	// finds it on its default PATH.
+	darwinLinkDir = "/usr/local/bin"
+
+	// darwinPathHint is the shell line for a Mac where the link is not made.
+	darwinPathHint = `export PATH="$HOME/.watchools-worker/bin:$PATH"`
+
+	// hiddenValue stands in for an environment value a dry run must not print.
+	hiddenValue = "(hidden)"
+
+	// The well-known SIDs a Windows state directory may already be owned by.
+	sidSystem         = "S-1-5-18"
+	sidAdministrators = "S-1-5-32-544"
 )
+
+// ownedRunFlags are the run flags the installer writes, each with a value;
+// every other argument of an installed agent is the owner's and is kept.
+var ownedRunFlags = []string{
+	"--cloud",
+	"--root",
+	"--name",
+	"--rescan-interval",
+	"--state",
+}
+
+// windowsTools are the converters an install warns about when the service's
+// machine PATH lacks them.
+var windowsTools = []string{
+	"ffmpeg",
+	"ffprobe",
+}
 
 // supplementaryGroups are the device groups that own /dev/dri, for hardware
 // transcoding; the unit names only those that exist on the host.
@@ -71,8 +106,10 @@ func validate(s Settings) error {
 		return errors.New("at least one root is required")
 	}
 
-	if strings.ContainsAny(s.Name, "\r\n") {
-		return errors.New("a newline in the name is not supported")
+	// A control character would end a line of the env file or garble the
+	// terminal that prints the name.
+	if strings.ContainsFunc(s.Name, unicode.IsControl) {
+		return fmt.Errorf("a control character in the name is not supported: %q", s.Name)
 	}
 
 	if s.RescanInterval < 0 {
@@ -104,9 +141,9 @@ func runArgs(s Settings, stateDir string) []string {
 	return append(args, "--rescan-interval", s.RescanInterval.String())
 }
 
-// parseRunArgs reads Settings back from runArgs output; a missing
-// --rescan-interval (an install.sh agent) is the default, other flags are
-// ignored.
+// parseRunArgs reads Settings back from runArgs output, a flag given as
+// --flag value or --flag=value; a missing --rescan-interval (an install.sh
+// agent) is the default, other flags are ignored.
 func parseRunArgs(args []string) (Settings, error) {
 	settings := Settings{
 		Cloud:          DefaultCloud,
@@ -114,7 +151,7 @@ func parseRunArgs(args []string) (Settings, error) {
 	}
 
 	for i := 0; i < len(args); i++ {
-		flag := args[i]
+		flag, value, inline := strings.Cut(args[i], "=")
 
 		switch flag {
 		case "--cloud", "--root", "--name", "--rescan-interval", "--state", "--admin":
@@ -122,12 +159,14 @@ func parseRunArgs(args []string) (Settings, error) {
 			continue
 		}
 
-		if i+1 == len(args) {
-			return Settings{}, fmt.Errorf("%s has no value", flag)
-		}
+		if !inline {
+			if i+1 == len(args) {
+				return Settings{}, fmt.Errorf("%s has no value", flag)
+			}
 
-		i++
-		value := args[i]
+			i++
+			value = args[i]
+		}
 
 		switch flag {
 		case "--cloud":
@@ -147,6 +186,32 @@ func parseRunArgs(args []string) (Settings, error) {
 	}
 
 	return settings, nil
+}
+
+// extraRunArgs are the arguments of an installed run command the installer
+// does not own, in their order: a flag the owner added by hand (--remote-url,
+// --advertise, --admin) comes with its value.
+func extraRunArgs(args []string) []string {
+	var extra []string
+
+	for i := 0; i < len(args); i++ {
+		if i == 0 && args[0] == "run" {
+			continue
+		}
+
+		flag, _, inline := strings.Cut(args[i], "=")
+		if slices.Contains(ownedRunFlags, flag) {
+			if !inline {
+				i++
+			}
+
+			continue
+		}
+
+		extra = append(extra, args[i])
+	}
+
+	return extra
 }
 
 // renderUnit is the systemd unit. groupExists answers whether a host group
@@ -385,9 +450,38 @@ func newDarwinPaths(home string) darwinPaths {
 	}
 }
 
+// envVar is one EnvironmentVariables entry of a launchd agent.
+type envVar struct {
+	key   string
+	value string
+}
+
+// agentExtras are what the owner added to an installed agent by hand: run
+// flags the installer does not own and environment variables besides PATH,
+// such as WATCHOOLS_WORKER_TUNNEL_TOKEN. A rewrite keeps them.
+type agentExtras struct {
+	args []string
+	env  []envVar
+}
+
+// masked is extras with every environment value hidden, for a dry run.
+func (e agentExtras) masked() agentExtras {
+	env := make([]envVar, 0, len(e.env))
+
+	for _, variable := range e.env {
+		env = append(env, envVar{key: variable.key, value: hiddenValue})
+	}
+
+	return agentExtras{
+		args: e.args,
+		env:  env,
+	}
+}
+
 // renderPlist is the launchd agent; ProgramArguments carry every setting,
-// the admin socket takes its default, <state>/admin.sock.
-func renderPlist(paths darwinPaths, s Settings) string {
+// then the owner's own flags, and the admin socket takes its default,
+// <state>/admin.sock unless one of those flags names another.
+func renderPlist(paths darwinPaths, s Settings, extras agentExtras) string {
 	var plist strings.Builder
 
 	plist.WriteString(`<?xml version="1.0" encoding="UTF-8"?>
@@ -400,7 +494,9 @@ func renderPlist(paths darwinPaths, s Settings) string {
 	<array>
 `)
 
-	for _, arg := range append([]string{paths.binary}, runArgs(s, paths.state)...) {
+	args := append([]string{paths.binary}, runArgs(s, paths.state)...)
+
+	for _, arg := range append(args, extras.args...) {
 		plist.WriteString("\t\t<string>" + xmlEscape(arg) + "</string>\n")
 	}
 
@@ -409,7 +505,14 @@ func renderPlist(paths darwinPaths, s Settings) string {
 	<dict>
 		<key>PATH</key>
 		<string>` + agentPath + `</string>
-	</dict>
+`)
+
+	for _, variable := range extras.env {
+		plist.WriteString("\t\t<key>" + xmlEscape(variable.key) + "</key>\n")
+		plist.WriteString("\t\t<string>" + xmlEscape(variable.value) + "</string>\n")
+	}
+
+	plist.WriteString(`	</dict>
 	<key>RunAtLoad</key>
 	<true/>
 	<key>KeepAlive</key>
@@ -437,14 +540,24 @@ func xmlEscape(value string) string {
 	return xmlEscaper.Replace(value)
 }
 
-// parsePlistArgs reads the ProgramArguments strings of an XML plist.
-func parsePlistArgs(data []byte) ([]string, error) {
+// agentPlist is what an installed agent's XML plist runs: ProgramArguments,
+// the executable first, and EnvironmentVariables in their order.
+type agentPlist struct {
+	args []string
+	env  []envVar
+}
+
+// parsePlist reads the ProgramArguments and EnvironmentVariables of an XML
+// plist; one without ProgramArguments is an error.
+func parsePlist(data []byte) (agentPlist, error) {
 	decoder := xml.NewDecoder(bytes.NewReader(data))
 
 	var (
+		agent   agentPlist
 		lastKey string
+		envKey  string
 		inArgs  bool
-		args    []string
+		inEnv   bool
 		found   bool
 	)
 
@@ -455,15 +568,22 @@ func parsePlistArgs(data []byte) ([]string, error) {
 		}
 
 		if err != nil {
-			return nil, fmt.Errorf("parse plist: %w", err)
+			return agentPlist{}, fmt.Errorf("parse plist: %w", err)
+		}
+
+		if end, ok := token.(xml.EndElement); ok {
+			switch {
+			case inArgs && end.Name.Local == "array":
+				inArgs = false
+			case inEnv && end.Name.Local == "dict":
+				inEnv = false
+			}
+
+			continue
 		}
 
 		start, ok := token.(xml.StartElement)
 		if !ok {
-			if end, ok := token.(xml.EndElement); ok && inArgs && end.Name.Local == "array" {
-				return args, nil
-			}
-
 			continue
 		}
 
@@ -471,28 +591,38 @@ func parsePlistArgs(data []byte) ([]string, error) {
 		case start.Name.Local == "key":
 			var key string
 			if err := decoder.DecodeElement(&key, &start); err != nil {
-				return nil, fmt.Errorf("parse plist: %w", err)
+				return agentPlist{}, fmt.Errorf("parse plist: %w", err)
 			}
 
-			lastKey = key
-		case start.Name.Local == "array" && lastKey == "ProgramArguments":
+			if inEnv {
+				envKey = key
+			} else {
+				lastKey = key
+			}
+		case start.Name.Local == "array" && !inEnv && lastKey == "ProgramArguments":
 			inArgs = true
 			found = true
-		case start.Name.Local == "string" && inArgs:
-			var arg string
-			if err := decoder.DecodeElement(&arg, &start); err != nil {
-				return nil, fmt.Errorf("parse plist: %w", err)
+		case start.Name.Local == "dict" && !inArgs && lastKey == "EnvironmentVariables":
+			inEnv = true
+		case start.Name.Local == "string" && (inArgs || inEnv):
+			var value string
+			if err := decoder.DecodeElement(&value, &start); err != nil {
+				return agentPlist{}, fmt.Errorf("parse plist: %w", err)
 			}
 
-			args = append(args, arg)
+			if inArgs {
+				agent.args = append(agent.args, value)
+			} else {
+				agent.env = append(agent.env, envVar{key: envKey, value: value})
+			}
 		}
 	}
 
 	if !found {
-		return nil, errors.New("parse plist: no ProgramArguments")
+		return agentPlist{}, errors.New("parse plist: no ProgramArguments")
 	}
 
-	return args, nil
+	return agent, nil
 }
 
 // windowsPaths are the service's binary, state and log, rendered with
@@ -574,4 +704,73 @@ func checkWindowsRoot(root string, driveOf func(drive string) driveKind) error {
 
 func isDriveLetter(b byte) bool {
 	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+// withPathEntry appends entry to a Windows PATH value unless an equal entry
+// is already in it, so a reinstall leaves PATH as it was.
+func withPathEntry(path string, entry string) string {
+	if slices.ContainsFunc(strings.Split(path, ";"), func(existing string) bool {
+		return samePathEntry(existing, entry)
+	}) {
+		return path
+	}
+
+	trimmed := strings.TrimRight(path, ";")
+	if trimmed == "" {
+		return entry
+	}
+
+	return trimmed + ";" + entry
+}
+
+// withoutPathEntry drops every entry equal to entry from a Windows PATH value
+// and leaves the rest as they were.
+func withoutPathEntry(path string, entry string) string {
+	entries := strings.Split(path, ";")
+	kept := slices.DeleteFunc(slices.Clone(entries), func(existing string) bool {
+		return samePathEntry(existing, entry)
+	})
+
+	if len(kept) == len(entries) {
+		return path
+	}
+
+	return strings.Join(kept, ";")
+}
+
+// samePathEntry compares two PATH entries as Windows does: in any case and
+// with or without a trailing backslash.
+func samePathEntry(a string, b string) bool {
+	a = strings.TrimRight(strings.Trim(a, `"`), `\`)
+	b = strings.TrimRight(strings.Trim(b, `"`), `\`)
+
+	return a != "" && strings.EqualFold(a, b)
+}
+
+// missingWindowsTools are the converters no directory of an expanded machine
+// PATH holds as <dir>\<tool>.exe; exists reports whether a file is there.
+func missingWindowsTools(machinePath string, exists func(path string) bool) []string {
+	var missing []string
+
+	for _, tool := range windowsTools {
+		found := slices.ContainsFunc(strings.Split(machinePath, ";"), func(dir string) bool {
+			dir = strings.TrimRight(strings.Trim(dir, `"`), `\`)
+
+			return dir != "" && exists(dir+`\`+tool+".exe")
+		})
+
+		if !found {
+			missing = append(missing, tool)
+		}
+	}
+
+	return missing
+}
+
+// trustedStateOwner reports whether a state directory that already exists is
+// owned by SYSTEM or the Administrators group. Any other owner could have
+// planted it, and as its owner could rewrite its ACL after the install
+// locked it, so the install refuses to adopt it.
+func trustedStateOwner(sid string) bool {
+	return sid == sidSystem || sid == sidAdministrators
 }

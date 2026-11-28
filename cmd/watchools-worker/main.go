@@ -69,7 +69,7 @@ commands:
   restart    restart the service
   status     show the worker's state [--json]
   logs       print the worker's log [-f]
-  pair       get a pair code for the app's Add source > Watchools Sunucusu
+  pair       get a pair code for the app's Add source > Watchools Server
   unpair     delete the worker from the cloud and forget the pairing [--yes]
   roots      list | add <dir> | remove <dir>: the folders the worker may expose
   config     get <key> | set <key> <value>: name, rescan-interval or cloud

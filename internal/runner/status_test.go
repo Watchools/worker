@@ -425,6 +425,17 @@ func TestStatusPageOfAPairedWorkerShowsNoSecret(t *testing.T) {
 	}
 }
 
+func TestStatusPageOfADormantWorkerNamesThePairCommand(t *testing.T) {
+	r := statusRunner(t, nil)
+	r.status.dormant()
+
+	page := serveLan(r, lanRequest("/", "203.0.113.7:51000", "192.168.1.10:8737")).Body.String()
+
+	if !strings.Contains(page, "dormant") || !strings.Contains(page, "watchools-worker pair") {
+		t.Fatalf("page:\n%s", page)
+	}
+}
+
 func TestStatusPageSaysConnectingBeforeACode(t *testing.T) {
 	r := statusRunner(t, nil)
 	r.status.connecting()

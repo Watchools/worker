@@ -248,6 +248,9 @@ h1 { margin-bottom: 0.25rem; }
 <h1>{{.Name}}</h1>
 <p class="muted">Watchools Worker {{.Version}}</p>
 <p>State: <strong>{{.Phase}}</strong></p>
+{{- if .Dormant}}
+<p>This worker was unpaired. To pair it again, run <code>watchools-worker pair</code> on it.</p>
+{{- end}}
 {{- if .Local}}
 {{- if .UserCode}}
 <p>Pair code</p>
@@ -274,6 +277,7 @@ type statusPage struct {
 	Name     string
 	Version  string
 	Phase    pairingPhase
+	Dormant  bool
 	Local    bool
 	UserCode string
 	Roots    []string
@@ -287,6 +291,7 @@ func (h *lanHandler) serveStatusPage(w http.ResponseWriter, r *http.Request) {
 		Name:    h.name,
 		Version: version.Version,
 		Phase:   phase,
+		Dormant: phase == phaseDormant,
 		Local:   h.local.allows(r),
 	}
 

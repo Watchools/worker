@@ -9,8 +9,11 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode/utf16"
+	"unsafe"
 
 	"golang.org/x/sys/windows"
+	"golang.org/x/sys/windows/registry"
 	"golang.org/x/sys/windows/svc"
 	"golang.org/x/sys/windows/svc/mgr"
 )
@@ -128,6 +131,16 @@ func (w *windowsService) planInstall(ctx context.Context, want Settings, log io.
 		plan.copyBinary(w.executable, w.paths.binary)
 	}
 
+	plan.add("add "+w.paths.binDir+" to the machine PATH", func(context.Context) error {
+		return editMachinePath(func(path string) string {
+			return withPathEntry(path, w.paths.binDir)
+		})
+	})
+
+	if err := warnMissingWindowsTools(log); err != nil {
+		return nil, err
+	}
+
 	// 3. The service, then the state directory locked to it.
 	plan.add(
 		fmt.Sprintf("create the %s service as %s: %s", windowsServiceName, windowsAccount, commandLineOf(config)),
@@ -136,11 +149,11 @@ func (w *windowsService) planInstall(ctx context.Context, want Settings, log io.
 		},
 	)
 
-	plan.mkdir(w.paths.state, 0o755)
 	plan.add(
-		"restrict "+w.paths.state+" to SYSTEM, Administrators and "+windowsAccount,
+		"create "+w.paths.state+", owned by Administrators and restricted to SYSTEM, Administrators and "+
+			windowsAccount,
 		func(context.Context) error {
-			return secureState(w.paths.state)
+			return prepareState(w.paths.state)
 		},
 	)
 
@@ -309,19 +322,73 @@ func updateCommandLine(service *mgr.Service, config windowsConfig, wanted *mgr.C
 	return nil
 }
 
-// secureState gives the state directory, which holds the worker token, a
-// protected DACL: SYSTEM, Administrators and the service's virtual account,
-// inherited by everything below it. The service SID resolves only once the
-// service exists, so this runs after createOrUpdate.
-func secureState(state string) error {
+// prepareState creates the state directory, which holds the worker token,
+// owned by Administrators with a protected DACL: SYSTEM, Administrators and
+// the service's virtual account, inherited by everything below it. Creating
+// it with that descriptor leaves no moment in which it is open. A directory
+// that already exists is adopted only when SYSTEM or Administrators own it,
+// then given the same owner and DACL. The service SID resolves only once
+// the service exists, so this runs after createOrUpdate.
+func prepareState(state string) error {
+	// 1. The descriptor, with the service SID.
 	sid, _, _, err := windows.LookupSID("", windowsAccount)
 	if err != nil {
 		return fmt.Errorf("look up %s: %w", windowsAccount, err)
 	}
 
 	descriptor, err := windows.SecurityDescriptorFromString(
-		"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;" + sid.String() + ")",
+		"O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;" + sid.String() + ")",
 	)
+	if err != nil {
+		return fmt.Errorf("state ACL: %w", err)
+	}
+
+	// 2. A new directory gets it at creation.
+	name, err := windows.UTF16PtrFromString(state)
+	if err != nil {
+		return fmt.Errorf("state %s: %w", state, err)
+	}
+
+	err = windows.CreateDirectory(name, &windows.SecurityAttributes{
+		Length:             uint32(unsafe.Sizeof(windows.SecurityAttributes{})),
+		SecurityDescriptor: descriptor,
+	})
+	if err == nil {
+		return nil
+	}
+
+	if !errors.Is(err, windows.ERROR_ALREADY_EXISTS) {
+		return fmt.Errorf("create %s: %w", state, err)
+	}
+
+	// 3. An existing one only from a trusted owner, else whoever made it
+	// could rewrite its ACL after this install locked it.
+	current, err := windows.GetNamedSecurityInfo(state, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION)
+	if err != nil {
+		return fmt.Errorf("read the owner of %s: %w", state, err)
+	}
+
+	owner, _, err := current.Owner()
+	if err != nil {
+		return fmt.Errorf("read the owner of %s: %w", state, err)
+	}
+
+	if !trustedStateOwner(owner.String()) {
+		return fmt.Errorf(
+			"%s already exists and is owned by %s, not SYSTEM or Administrators: delete it (or take ownership "+
+				"of it as Administrators), then run the install again",
+			state,
+			owner.String(),
+		)
+	}
+
+	return restrictState(state, descriptor)
+}
+
+// restrictState puts descriptor's owner and protected DACL on an existing
+// state directory; the DACL's inheritable entries reach what is inside.
+func restrictState(state string, descriptor *windows.SECURITY_DESCRIPTOR) error {
+	owner, _, err := descriptor.Owner()
 	if err != nil {
 		return fmt.Errorf("state ACL: %w", err)
 	}
@@ -334,14 +401,130 @@ func secureState(state string) error {
 	err = windows.SetNamedSecurityInfo(
 		state,
 		windows.SE_FILE_OBJECT,
-		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION,
-		nil,
+		windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION|
+			windows.PROTECTED_DACL_SECURITY_INFORMATION,
+		owner,
 		nil,
 		dacl,
 		nil,
 	)
 	if err != nil {
 		return fmt.Errorf("restrict %s: %w", state, err)
+	}
+
+	return nil
+}
+
+// environmentKey holds the machine environment, the PATH every service and
+// every new session starts with.
+const environmentKey = `SYSTEM\CurrentControlSet\Control\Session Manager\Environment`
+
+// machinePath is the machine PATH as stored, %SystemRoot% and the like
+// unexpanded; a missing value is empty.
+func machinePath() (string, error) {
+	key, err := registry.OpenKey(registry.LOCAL_MACHINE, environmentKey, registry.QUERY_VALUE)
+	if err != nil {
+		return "", fmt.Errorf("open the machine environment: %w", err)
+	}
+	defer key.Close()
+
+	path, _, err := key.GetStringValue("Path")
+	if errors.Is(err, registry.ErrNotExist) {
+		return "", nil
+	}
+
+	if err != nil {
+		return "", fmt.Errorf("read the machine PATH: %w", err)
+	}
+
+	return path, nil
+}
+
+// editMachinePath rewrites the machine PATH as edit returns it, kept a
+// REG_EXPAND_SZ so its %SystemRoot% entries still expand, and tells running
+// programs. An edit that changes nothing writes nothing.
+func editMachinePath(edit func(path string) string) error {
+	key, err := registry.OpenKey(registry.LOCAL_MACHINE, environmentKey, registry.QUERY_VALUE|registry.SET_VALUE)
+	if err != nil {
+		return fmt.Errorf("open the machine environment: %w", err)
+	}
+	defer key.Close()
+
+	current, _, err := key.GetStringValue("Path")
+	if err != nil && !errors.Is(err, registry.ErrNotExist) {
+		return fmt.Errorf("read the machine PATH: %w", err)
+	}
+
+	next := edit(current)
+	if next == current {
+		return nil
+	}
+
+	if err := key.SetExpandStringValue("Path", next); err != nil {
+		return fmt.Errorf("write the machine PATH: %w", err)
+	}
+
+	broadcastEnvironmentChange()
+
+	return nil
+}
+
+const (
+	hwndBroadcast    = 0xffff
+	wmSettingChange  = 0x001a
+	smtoAbortIfHung  = 0x0002
+	broadcastTimeout = 5000
+)
+
+var (
+	user32             = windows.NewLazySystemDLL("user32.dll")
+	sendMessageTimeout = user32.NewProc("SendMessageTimeoutW")
+
+	// environmentArea is the lParam of WM_SETTINGCHANGE for the environment.
+	environmentArea = utf16.Encode([]rune("Environment\x00"))
+)
+
+// broadcastEnvironmentChange sends WM_SETTINGCHANGE, so Explorer, and the
+// terminals it opens from now on, read the new PATH. Its result is not
+// checked on purpose: a window that does not answer within the timeout
+// keeps its old PATH until it restarts, which fails nothing the install did.
+func broadcastEnvironmentChange() {
+	var result uintptr
+
+	sendMessageTimeout.Call(
+		hwndBroadcast,
+		wmSettingChange,
+		0,
+		uintptr(unsafe.Pointer(&environmentArea[0])),
+		smtoAbortIfHung,
+		broadcastTimeout,
+		uintptr(unsafe.Pointer(&result)),
+	)
+}
+
+// warnMissingWindowsTools warns of ffmpeg and ffprobe the service will not
+// find: it sees the machine PATH only, never a user's own.
+func warnMissingWindowsTools(log io.Writer) error {
+	raw, err := machinePath()
+	if err != nil {
+		return err
+	}
+
+	expanded, err := registry.ExpandString(raw)
+	if err != nil {
+		return fmt.Errorf("expand the machine PATH: %w", err)
+	}
+
+	exists := func(path string) bool {
+		info, err := os.Stat(path)
+
+		return err == nil && info.Mode().IsRegular()
+	}
+
+	for _, tool := range missingWindowsTools(expanded, exists) {
+		fmt.Fprintf(log, "warning: %s.exe is not on the machine PATH, which is the only PATH the service sees; "+
+			"install ffmpeg for all users (winget install --scope machine Gyan.FFmpeg) or add its bin folder to "+
+			"the system PATH\n", tool)
 	}
 
 	return nil
@@ -412,15 +595,107 @@ func (w *windowsService) Uninstall(ctx context.Context, purge bool) error {
 		return err
 	}
 
-	if err := w.runner.RemoveAll(w.paths.binDir); err != nil {
+	// The state first: a binary still in use must not stop a purge.
+	if purge {
+		if err := w.runner.RemoveAll(w.paths.state); err != nil {
+			return err
+		}
+	}
+
+	err = editMachinePath(func(path string) string {
+		return withoutPathEntry(path, w.paths.binDir)
+	})
+	if err != nil {
 		return err
 	}
 
-	if purge {
-		return w.runner.RemoveAll(w.paths.state)
+	return w.removeBinaries()
+}
+
+// removeBinaries deletes the binary directory. Windows refuses to delete a
+// running executable, this uninstall's own included, but lets it be renamed:
+// it is moved aside and, with the directory, deleted at the next restart.
+func (w *windowsService) removeBinaries() error {
+	removeErr := w.runner.RemoveAll(w.paths.binDir)
+	if removeErr == nil {
+		return nil
+	}
+
+	// 1. Rename the in-use binary aside; a failure here is not an in-use exe.
+	aside := w.paths.binary + ".removed"
+	if err := os.Rename(w.paths.binary, aside); err != nil {
+		return errors.Join(removeErr, err)
+	}
+
+	// 2. Everything else in the directory goes now.
+	entries, err := os.ReadDir(w.paths.binDir)
+	if err != nil {
+		return fmt.Errorf("remove %s: %w", w.paths.binDir, err)
+	}
+
+	for _, entry := range entries {
+		path := filepath.Join(w.paths.binDir, entry.Name())
+		if strings.EqualFold(path, aside) {
+			continue
+		}
+
+		if err := os.RemoveAll(path); err != nil {
+			return fmt.Errorf("remove %s: %w", path, err)
+		}
+	}
+
+	// 3. The file, then its now empty directory, at the next restart.
+	for _, path := range []string{
+		aside,
+		w.paths.binDir,
+	} {
+		if err := deleteAtRestart(path); err != nil {
+			return err
+		}
 	}
 
 	return nil
+}
+
+// deleteAtRestart has Windows delete path when it next starts.
+func deleteAtRestart(path string) error {
+	name, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return fmt.Errorf("schedule %s for removal: %w", path, err)
+	}
+
+	if err := windows.MoveFileEx(name, nil, windows.MOVEFILE_DELAY_UNTIL_REBOOT); err != nil {
+		return fmt.Errorf("schedule %s for removal at restart: %w", path, err)
+	}
+
+	return nil
+}
+
+// Binary is the executable the registered service command line starts.
+func (w *windowsService) Binary(context.Context) (string, error) {
+	var binary string
+
+	err := withService(queryAccess, false, func(service *mgr.Service) error {
+		config, err := service.Config()
+		if err != nil {
+			return fmt.Errorf("read the %s service: %w", windowsServiceName, err)
+		}
+
+		args, err := windows.DecomposeCommandLine(config.BinaryPathName)
+		if err != nil {
+			return fmt.Errorf("the %s service command line: %w", windowsServiceName, err)
+		}
+
+		if len(args) == 0 {
+			return fmt.Errorf("the %s service has an empty command line", windowsServiceName)
+		}
+
+		binary = args[0]
+
+		return nil
+	})
+
+	return binary, err
 }
 
 func (w *windowsService) Start(context.Context) error {

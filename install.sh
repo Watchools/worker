@@ -190,10 +190,15 @@ obtain_binary() {
 }
 
 # The Linux service needs root, which the binary checks; sudo stands in when this shell is not root.
+# A dry run of a fresh install needs none, but one over an installed worker reads the 0600 env file.
 set_privilege() {
   sudo=""
 
-  if [ "$os" != linux ] || [ "$dry_run" -eq 1 ] || [ "$(id -u)" -eq 0 ]; then
+  if [ "$os" != linux ] || [ "$(id -u)" -eq 0 ]; then
+    return 0
+  fi
+
+  if [ "$dry_run" -eq 1 ] && [ ! -e /etc/watchools-worker.env ]; then
     return 0
   fi
 

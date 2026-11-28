@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+
+	"golang.org/x/sys/unix"
 )
 
 // New is the launchd user agent of the invoking user, run through runner.
@@ -23,7 +25,12 @@ func New(runner Runner) (Service, error) {
 		home:       home,
 		executable: executable,
 		hasTool:    onAgentPath,
+		writable:   writable,
 	}), nil
+}
+
+func writable(dir string) bool {
+	return unix.Access(dir, unix.W_OK) == nil
 }
 
 // onAgentPath looks a tool up on the agent's PATH, not this shell's: the

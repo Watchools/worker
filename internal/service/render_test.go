@@ -193,12 +193,14 @@ func TestCheckLinuxRootRefusesWhatTheEnvFileAndUnitWouldMangle(t *testing.T) {
 
 func TestRenderPlistCarriesTheRunFlags(t *testing.T) {
 	paths := newDarwinPaths("/Users/owner")
-	plist := renderPlist(paths, sampleSettings())
+	plist := renderPlist(paths, sampleSettings(), agentExtras{})
 
-	args, err := parsePlistArgs([]byte(plist))
+	agent, err := parsePlist([]byte(plist))
 	if err != nil {
-		t.Fatalf("parsePlistArgs: %v", err)
+		t.Fatalf("parsePlist: %v", err)
 	}
+
+	args := agent.args
 
 	want := []string{
 		"/Users/owner/.watchools-worker/bin/watchools-worker",
@@ -237,12 +239,12 @@ func TestParseRunArgsReadsWhatTheRenderedPlistCarries(t *testing.T) {
 	settings := sampleSettings()
 	settings.Name = `<Tom & "Jerry">`
 
-	args, err := parsePlistArgs([]byte(renderPlist(newDarwinPaths("/Users/owner"), settings)))
+	agent, err := parsePlist([]byte(renderPlist(newDarwinPaths("/Users/owner"), settings, agentExtras{})))
 	if err != nil {
-		t.Fatalf("parsePlistArgs: %v", err)
+		t.Fatalf("parsePlist: %v", err)
 	}
 
-	got, err := parseRunArgs(args[1:])
+	got, err := parseRunArgs(agent.args[1:])
 	if err != nil {
 		t.Fatalf("parseRunArgs: %v", err)
 	}
@@ -368,5 +370,198 @@ func TestCheckWindowsRootRefusesAMappedDriveWithAUNCHint(t *testing.T) {
 		if err := checkWindowsRoot(root, driveOf); err == nil {
 			t.Errorf("checkWindowsRoot(%q) = nil, want a refusal", root)
 		}
+	}
+}
+
+func TestValidateRefusesAControlCharacterInTheName(t *testing.T) {
+	for _, name := range []string{
+		"Den\nroom",
+		"Den\rroom",
+		"Den\troom",
+		"Den\x00room",
+		"Den\x1b[31m",
+		"Den\u0085room",
+	} {
+		settings := sampleSettings()
+		settings.Name = name
+
+		if err := validate(settings); err == nil {
+			t.Errorf("validate(name %q) = nil, want a refusal", name)
+		}
+	}
+
+	settings := sampleSettings()
+	settings.Name = "Salon çatı"
+
+	if err := validate(settings); err != nil {
+		t.Errorf("validate(%q) = %v", settings.Name, err)
+	}
+}
+
+func TestParseRunArgsReadsTheEqualsForm(t *testing.T) {
+	got, err := parseRunArgs([]string{
+		"run",
+		"--cloud=https://api.example.test/api/v1",
+		"--root=/srv/media",
+		"--rescan-interval=1h",
+	})
+	if err != nil {
+		t.Fatalf("parseRunArgs: %v", err)
+	}
+
+	want := Settings{
+		Cloud: "https://api.example.test/api/v1",
+		Roots: []string{
+			"/srv/media",
+		},
+		RescanInterval: time.Hour,
+	}
+
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("parseRunArgs = %+v, want %+v", got, want)
+	}
+}
+
+func TestExtraRunArgsKeepsWhatTheInstallerDoesNotOwn(t *testing.T) {
+	got := extraRunArgs([]string{
+		"run",
+		"--cloud",
+		"https://api.example.test/api/v1",
+		"--remote-url",
+		"https://media.example.com",
+		"--root",
+		"/srv/media",
+		"--state",
+		"/Users/owner/.watchools-worker",
+		"--advertise=192.168.1.5:8737",
+		"--name=Den",
+		"--rescan-interval",
+		"30m0s",
+		"--admin",
+		"/tmp/w/admin.sock",
+	})
+
+	want := []string{
+		"--remote-url",
+		"https://media.example.com",
+		"--advertise=192.168.1.5:8737",
+		"--admin",
+		"/tmp/w/admin.sock",
+	}
+
+	if !slices.Equal(got, want) {
+		t.Errorf("extraRunArgs = %q, want %q", got, want)
+	}
+}
+
+func TestRenderPlistKeepsTheOwnersFlagsAndEnvironment(t *testing.T) {
+	extras := agentExtras{
+		args: []string{
+			"--remote-url",
+			"https://media.example.com",
+		},
+		env: []envVar{
+			{key: "WATCHOOLS_WORKER_TUNNEL_TOKEN", value: "invented-token"},
+			{key: "LANG", value: "en_US.UTF-8"},
+		},
+	}
+
+	agent, err := parsePlist([]byte(renderPlist(newDarwinPaths("/Users/owner"), sampleSettings(), extras)))
+	if err != nil {
+		t.Fatalf("parsePlist: %v", err)
+	}
+
+	if got := agent.args[len(agent.args)-2:]; !slices.Equal(got, extras.args) {
+		t.Errorf("ProgramArguments end with %q, want %q", got, extras.args)
+	}
+
+	wantEnv := append([]envVar{{key: "PATH", value: agentPath}}, extras.env...)
+	if !slices.Equal(agent.env, wantEnv) {
+		t.Errorf("EnvironmentVariables = %+v, want %+v", agent.env, wantEnv)
+	}
+
+	shown := renderPlist(newDarwinPaths("/Users/owner"), sampleSettings(), extras.masked())
+	if strings.Contains(shown, "invented-token") || strings.Contains(shown, "en_US.UTF-8") {
+		t.Errorf("the masked plist shows an environment value:\n%s", shown)
+	}
+
+	if !strings.Contains(shown, "WATCHOOLS_WORKER_TUNNEL_TOKEN") || !strings.Contains(shown, agentPath) {
+		t.Errorf("the masked plist lost a key or PATH:\n%s", shown)
+	}
+}
+
+func TestPathEntriesAreAddedOnceAndRemovedInAnyCase(t *testing.T) {
+	entry := `C:\Program Files\Watchools Worker`
+	system := `%SystemRoot%\system32;%SystemRoot%`
+
+	added := withPathEntry(system, entry)
+	if added != system+";"+entry {
+		t.Errorf("withPathEntry = %q", added)
+	}
+
+	if again := withPathEntry(added, entry); again != added {
+		t.Errorf("withPathEntry twice = %q, want %q", again, added)
+	}
+
+	if trailing := withPathEntry(system+";", entry); trailing != system+";"+entry {
+		t.Errorf("withPathEntry after a trailing ; = %q", trailing)
+	}
+
+	other := `c:\program files\watchools worker\;` + system
+	if got := withPathEntry(other, entry); got != other {
+		t.Errorf("withPathEntry with the entry in another case = %q", got)
+	}
+
+	if empty := withPathEntry("", entry); empty != entry {
+		t.Errorf("withPathEntry of an empty PATH = %q", empty)
+	}
+
+	removed := withoutPathEntry(`C:\Tools;c:\program files\watchools worker\;`+system+";"+entry, entry)
+	if removed != `C:\Tools;`+system {
+		t.Errorf("withoutPathEntry = %q", removed)
+	}
+
+	if same := withoutPathEntry(system, entry); same != system {
+		t.Errorf("withoutPathEntry without the entry = %q, want it unchanged", same)
+	}
+}
+
+func TestTrustedStateOwnerIsSystemOrAdministrators(t *testing.T) {
+	for sid, want := range map[string]bool{
+		"S-1-5-18":            true,
+		"S-1-5-32-544":        true,
+		"S-1-5-32-545":        false,
+		"S-1-5-21-1-2-3-1001": false,
+		"S-1-1-0":             false,
+		"S-1-5-80-1-2-3-4-5":  false,
+		"":                    false,
+	} {
+		if got := trustedStateOwner(sid); got != want {
+			t.Errorf("trustedStateOwner(%q) = %t, want %t", sid, got, want)
+		}
+	}
+}
+
+func TestMissingWindowsToolsLooksOnTheMachinePath(t *testing.T) {
+	present := map[string]bool{
+		`C:\ffmpeg\bin\ffprobe.exe`: true,
+	}
+	exists := func(path string) bool {
+		return present[path]
+	}
+
+	got := missingWindowsTools(`C:\Windows\system32;;C:\ffmpeg\bin\`, exists)
+	if !slices.Equal(got, []string{"ffmpeg"}) {
+		t.Errorf("missingWindowsTools = %q, want [ffmpeg]", got)
+	}
+
+	present[`C:\ffmpeg\bin\ffmpeg.exe`] = true
+
+	if got := missingWindowsTools(`C:\ffmpeg\bin`, exists); len(got) != 0 {
+		t.Errorf("missingWindowsTools = %q, want none", got)
+	}
+
+	if got := missingWindowsTools("", exists); !slices.Equal(got, []string{"ffmpeg", "ffprobe"}) {
+		t.Errorf("missingWindowsTools of an empty PATH = %q", got)
 	}
 }

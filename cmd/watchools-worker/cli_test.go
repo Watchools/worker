@@ -34,7 +34,10 @@ type fakeService struct {
 	plan     string
 	logs     string
 
-	readErr, writeErr, installErr, uninstallErr, restartErr, startErr error
+	readErr, writeErr, installErr, uninstallErr, restartErr, startErr, statusErr error
+
+	binary    string
+	binaryErr error
 
 	installed service.Settings
 	written   service.Settings
@@ -82,7 +85,13 @@ func (f *fakeService) Restart(context.Context) error {
 func (f *fakeService) Status(context.Context) (service.Status, error) {
 	f.h.calls = append(f.h.calls, "ServiceStatus")
 
-	return f.status, nil
+	return f.status, f.statusErr
+}
+
+func (f *fakeService) Binary(context.Context) (string, error) {
+	f.h.calls = append(f.h.calls, "Binary")
+
+	return f.binary, f.binaryErr
 }
 
 func (f *fakeService) Logs(_ context.Context, w io.Writer, follow bool) error {
@@ -186,7 +195,13 @@ func newHarness() *harness {
 			Name:           "Attic",
 			RescanInterval: 30 * time.Minute,
 		},
-		plan: "+ write the service",
+		status: service.Status{
+			Running: true,
+			PID:     4242,
+			State:   "active",
+		},
+		plan:   "+ write the service",
+		binary: "/usr/local/bin/watchools-worker",
 	}
 	h.adm = &fakeAdmin{
 		h: h,
@@ -244,6 +259,9 @@ func newHarness() *harness {
 		},
 		pairWait: 250 * time.Millisecond,
 		pairPoll: time.Millisecond,
+		isRoot: func() bool {
+			return true
+		},
 	}
 
 	return h
@@ -332,6 +350,26 @@ func TestStatusWithNoWorkerSaysHowToStartIt(t *testing.T) {
 
 	h.assertExit(t, h.run("status"), exitFailure)
 	h.assertStderr(t, "watchools-worker start")
+	h.assertCalls(t, "Dial", "ServiceStatus")
+	h.assertStderr(t, "service manager: active, pid 4242")
+}
+
+func TestStatusWithNoWorkerAndNoServiceSaysItIsNotInstalled(t *testing.T) {
+	h := newHarness()
+	h.dialErr = fmt.Errorf("no worker answers: %w", fs.ErrNotExist)
+	h.svc.statusErr = service.ErrNotInstalled
+
+	h.assertExit(t, h.run("status"), exitFailure)
+	h.assertStderr(t, "service manager: not installed")
+}
+
+func TestStatusWithNoWorkerAndAStoppedServiceSaysSo(t *testing.T) {
+	h := newHarness()
+	h.dialErr = fmt.Errorf("no worker answers: %w", fs.ErrNotExist)
+	h.svc.status = service.Status{State: "inactive"}
+
+	h.assertExit(t, h.run("status"), exitFailure)
+	h.assertStderr(t, "service manager: inactive\n")
 }
 
 func TestAdminSocketDeniedPrintsTheLoginHint(t *testing.T) {
@@ -418,6 +456,51 @@ func TestRootsRemoveDropsTheRoot(t *testing.T) {
 	if !reflect.DeepEqual(h.svc.written.Roots, []string{"/media/b"}) {
 		t.Fatalf("roots = %v", h.svc.written.Roots)
 	}
+}
+
+// aliasedDir is a directory, its symlink-free path as an install stores it,
+// and a symlink to it.
+func aliasedDir(t *testing.T) (resolved string, alias string) {
+	t.Helper()
+
+	real := t.TempDir()
+
+	resolved, err := filepath.EvalSymlinks(real)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	alias = filepath.Join(t.TempDir(), "alias")
+	if err := os.Symlink(real, alias); err != nil {
+		t.Fatal(err)
+	}
+
+	return resolved, alias
+}
+
+func TestRootsRemoveMatchesTheStoredResolvedPath(t *testing.T) {
+	resolved, alias := aliasedDir(t)
+
+	h := newHarness()
+	h.svc.settings.Roots = []string{"/media/a", resolved}
+
+	h.assertExit(t, h.run("roots", "remove", alias), exitOK)
+	h.assertCalls(t, "ReadSettings", "WriteSettings")
+
+	if !reflect.DeepEqual(h.svc.written.Roots, []string{"/media/a"}) {
+		t.Fatalf("roots = %v", h.svc.written.Roots)
+	}
+}
+
+func TestRootsAddOfAnAliasOfAKnownRootChangesNothing(t *testing.T) {
+	resolved, alias := aliasedDir(t)
+
+	h := newHarness()
+	h.svc.settings.Roots = []string{resolved}
+
+	h.assertExit(t, h.run("roots", "add", alias), exitOK)
+	h.assertCalls(t, "ReadSettings")
+	h.assertStdout(t, "already")
 }
 
 func TestRootsRemoveOfAnUnknownRootFails(t *testing.T) {
@@ -598,7 +681,44 @@ func TestUninstallPurgeSkipsUnpairWhenNoWorkerRuns(t *testing.T) {
 	h.dialErr = fmt.Errorf("no worker answers: %w", fs.ErrNotExist)
 
 	h.assertExit(t, h.run("uninstall", "--purge", "--yes"), exitOK)
-	h.assertCalls(t, "Dial", "Uninstall(true)")
+	h.assertCalls(t, "Dial", "ServiceStatus", "Uninstall(true)")
+	h.assertStderr(t, "stays in your Watchools account")
+	h.assertStderr(t, "Settings > Workers")
+}
+
+func TestUninstallPurgeOfAWorkerThatIsNotInstalledDoesNotWarn(t *testing.T) {
+	h := newHarness()
+	h.dialErr = fmt.Errorf("no worker answers: %w", fs.ErrNotExist)
+	h.svc.statusErr = service.ErrNotInstalled
+
+	h.assertExit(t, h.run("uninstall", "--purge", "--yes"), exitOK)
+	h.assertCalls(t, "Dial", "ServiceStatus", "Uninstall(true)")
+
+	if strings.Contains(h.stderr.String(), "Settings > Workers") {
+		t.Fatalf("stderr = %q, want no account warning", h.stderr.String())
+	}
+}
+
+func TestUninstallPurgeAsAUserOnLinuxStopsBeforeDialling(t *testing.T) {
+	h := newHarness()
+	h.cli.isRoot = func() bool {
+		return false
+	}
+
+	h.assertExit(t, h.run("uninstall", "--purge", "--yes"), exitFailure)
+	h.assertCalls(t)
+	h.assertStderr(t, "sudo watchools-worker uninstall --purge --yes")
+}
+
+func TestUninstallPurgeAsAUserOnMacOSGoesAhead(t *testing.T) {
+	h := newHarness()
+	h.cli.goos = "darwin"
+	h.cli.isRoot = func() bool {
+		return false
+	}
+
+	h.assertExit(t, h.run("uninstall", "--purge", "--yes"), exitOK)
+	h.assertCalls(t, "Dial", "Status", "Unpair", "Uninstall(true)")
 }
 
 func TestUninstallPurgeStopsWhenTheSocketIsDenied(t *testing.T) {
@@ -761,11 +881,18 @@ func TestPairPrintsTheCodeOnceTheWorkerHasOne(t *testing.T) {
 
 	h.assertExit(t, h.run("pair"), exitOK)
 	h.assertStdout(t, "ABCD-EFGH")
-	h.assertStdout(t, "Watchools Sunucusu")
+	h.assertStdout(t, "Add source > Watchools Server")
 
 	if h.calls[1] != "Pair" {
 		t.Fatalf("calls = %v, want Pair right after Dial", h.calls)
 	}
+}
+
+func TestUsageNamesTheSourceInEnglish(t *testing.T) {
+	h := newHarness()
+
+	h.assertExit(t, h.run(), exitUsage)
+	h.assertStderr(t, "Add source > Watchools Server")
 }
 
 func TestPairSaysSoWhenTheWorkerIsAlreadyPaired(t *testing.T) {
@@ -797,8 +924,33 @@ func TestUpdateRestartsTheServiceAfterReplacingTheBinary(t *testing.T) {
 	h.updateResult = update.Result{From: "v1.0.0", To: "v1.1.0", Updated: true}
 
 	h.assertExit(t, h.run("update"), exitOK)
-	h.assertCalls(t, "Update", "Restart")
+	h.assertCalls(t, "Binary", "Update", "Restart")
 	h.assertStdout(t, "v1.1.0")
+
+	if h.updateOpts.Target != "/usr/local/bin/watchools-worker" {
+		t.Fatalf("Target = %q, want the installed binary", h.updateOpts.Target)
+	}
+}
+
+func TestUpdateWithoutAnInstalledServiceReplacesThisBinary(t *testing.T) {
+	h := newHarness()
+	h.svc.binaryErr = service.ErrNotInstalled
+	h.updateResult = update.Result{From: "v1.0.0", To: "v1.1.0"}
+
+	h.assertExit(t, h.run("update", "--check"), exitOK)
+	h.assertCalls(t, "Binary", "Update")
+
+	if h.updateOpts.Target != "" {
+		t.Fatalf("Target = %q, want empty (this executable)", h.updateOpts.Target)
+	}
+}
+
+func TestUpdateStopsWhenTheInstalledBinaryCannotBeRead(t *testing.T) {
+	h := newHarness()
+	h.svc.binaryErr = fmt.Errorf("read the plist: %w", fs.ErrPermission)
+
+	h.assertExit(t, h.run("update"), exitFailure)
+	h.assertCalls(t, "Binary")
 }
 
 func TestUpdateForwardsVersionAndCheck(t *testing.T) {
@@ -811,7 +963,7 @@ func TestUpdateForwardsVersionAndCheck(t *testing.T) {
 		t.Fatalf("options = %+v", h.updateOpts)
 	}
 
-	h.assertCalls(t, "Update")
+	h.assertCalls(t, "Binary", "Update")
 	h.assertStdout(t, "v0.9.0")
 }
 
@@ -821,7 +973,7 @@ func TestUpdateWithNothingNewerSaysSo(t *testing.T) {
 	h.updateErr = fmt.Errorf("%w: latest is v1.1.0", update.ErrNoNewer)
 
 	h.assertExit(t, h.run("update"), exitOK)
-	h.assertCalls(t, "Update")
+	h.assertCalls(t, "Binary", "Update")
 	h.assertStdout(t, "already on v1.1.0")
 }
 
@@ -831,7 +983,7 @@ func TestUpdateRefusalsFailWithTheirMessage(t *testing.T) {
 		h.updateErr = refusal
 
 		h.assertExit(t, h.run("update"), exitFailure)
-		h.assertCalls(t, "Update")
+		h.assertCalls(t, "Binary", "Update")
 		h.assertStderr(t, refusal.Error())
 	}
 }
@@ -896,6 +1048,25 @@ func TestDoctorFailsOnAnUnreadableRoot(t *testing.T) {
 
 	h.assertExit(t, h.run("doctor"), exitFailure)
 	h.assertStdout(t, "FAIL")
+}
+
+func TestDoctorOnWindowsSaysWhoMustReadAShare(t *testing.T) {
+	h := newHarness()
+	h.cli.goos = "windows"
+	h.svc.settings.Roots = []string{filepath.Join(t.TempDir(), "gone")}
+
+	h.assertExit(t, h.run("doctor"), exitFailure)
+	h.assertStdout(t, "computer account")
+	h.assertStdout(t, "Everyone")
+
+	h = newHarness()
+	h.svc.settings.Roots = []string{filepath.Join(t.TempDir(), "gone")}
+
+	h.assertExit(t, h.run("doctor"), exitFailure)
+
+	if strings.Contains(h.stdout.String(), "computer account") {
+		t.Fatalf("stdout = %q, want the share hint on Windows only", h.stdout.String())
+	}
 }
 
 func TestDoctorFallsBackToTheRunningWorkersRoots(t *testing.T) {

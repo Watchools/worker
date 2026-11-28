@@ -23,10 +23,6 @@ const (
 	// pipeName is the admin channel on Windows, whatever the state directory.
 	pipeName = `\\.\pipe\watchools-worker`
 
-	// serviceName is the Windows service whose virtual account
-	// (NT SERVICE\WatchoolsWorker) runs the worker.
-	serviceName = "WatchoolsWorker"
-
 	pipeBuffer = 64 << 10
 
 	// busyRetry is how long a dial waits before trying a busy pipe again.
@@ -86,7 +82,7 @@ func Listen(path string) (net.Listener, error) {
 // pipeSDDL is the pipe's DACL: generic all for SYSTEM, Administrators and
 // the service SID, protected from inheritance.
 func pipeSDDL() string {
-	return "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;" + serviceSID(serviceName) + ")"
+	return "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;" + serviceSID(WindowsServiceName) + ")"
 }
 
 // serviceSID is the SID Windows gives NT SERVICE\<name>: S-1-5-80 followed

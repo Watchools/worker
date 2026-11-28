@@ -70,6 +70,10 @@ type cli struct {
 	lookPath   func(name string) (string, error)
 	probeCloud func(ctx context.Context, url string) error
 
+	// isRoot reports whether this process runs as root, which a Linux write
+	// verb needs before it touches anything.
+	isRoot func() bool
+
 	// pairWait bounds how long pair waits for a code, polling every pairPoll.
 	pairWait, pairPoll time.Duration
 
@@ -102,6 +106,9 @@ func newCLI(ctx context.Context, stdout, stderr io.Writer) *cli {
 		probeCloud: probeCloud,
 		pairWait:   codeWait,
 		pairPoll:   codePoll,
+		isRoot: func() bool {
+			return os.Geteuid() == 0
+		},
 	}
 }
 
@@ -304,6 +311,12 @@ func (c *cli) uninstall(args []string) int {
 		return code
 	}
 
+	// A purge would unpair through the daemon before the removal refuses
+	// for want of root, leaving a worker unpaired but installed.
+	if *purge && c.goos == "linux" && !c.isRoot() {
+		return c.fail(fmt.Errorf("removing the system service and its state needs root: %w", fs.ErrPermission))
+	}
+
 	prompt := "Remove the Watchools Worker?"
 	if *purge {
 		prompt = "Remove the Watchools Worker and delete its state?"
@@ -320,7 +333,7 @@ func (c *cli) uninstall(args []string) int {
 
 	// A purge forgets the pairing locally; the cloud must hear of it first.
 	if *purge {
-		if code, ok := c.unpairIfPaired(); !ok {
+		if code, ok := c.unpairIfPaired(svc); !ok {
 			return code
 		}
 	}
@@ -334,15 +347,18 @@ func (c *cli) uninstall(args []string) int {
 	return exitOK
 }
 
-// unpairIfPaired unpairs through the running daemon. No daemon is nothing to
-// unpair; ok is false when the caller must stop with code.
-func (c *cli) unpairIfPaired() (code int, ok bool) {
+// unpairIfPaired unpairs through the running daemon; ok is false when the
+// caller must stop with code. With no daemon there is no one to unpair, so
+// an installed worker's purge goes on with a warning: the cloud still lists it.
+func (c *cli) unpairIfPaired(svc service.Service) (code int, ok bool) {
 	client, err := c.dial(c.ctx, admin.DefaultPaths(c.adminPath))
 
 	switch {
 	case errors.Is(err, fs.ErrPermission):
 		return c.adminFailure(err), false
 	case err != nil:
+		c.warnStillListed(svc)
+
 		return exitOK, true
 	}
 
@@ -364,6 +380,18 @@ func (c *cli) unpairIfPaired() (code int, ok bool) {
 	fmt.Fprintln(c.stdout, "Unpaired from the cloud.")
 
 	return exitOK, true
+}
+
+// warnStillListed tells the owner of an installed worker that no daemon
+// answered to unpair it. A service manager that cannot say whether it is
+// installed gets the warning too, as the state may still hold a pairing.
+func (c *cli) warnStillListed(svc service.Service) {
+	if _, err := svc.Status(c.ctx); errors.Is(err, service.ErrNotInstalled) {
+		return
+	}
+
+	fmt.Fprintln(c.stderr, "warning: the worker is not running, so it could not be unpaired: if it was paired, it "+
+		"stays in your Watchools account; remove it in the app under Settings > Workers")
 }
 
 // manage runs one lifecycle verb of the service.
@@ -403,8 +431,12 @@ func (c *cli) status(args []string) int {
 	}
 
 	client, err := c.dial(c.ctx, admin.DefaultPaths(c.adminPath))
-	if err != nil {
+	if errors.Is(err, fs.ErrPermission) {
 		return c.adminFailure(err)
+	}
+
+	if err != nil {
+		return c.serviceManagerView(c.adminFailure(err))
 	}
 
 	status, err := client.Status(c.ctx)
@@ -429,6 +461,30 @@ func (c *cli) status(args []string) int {
 	fmt.Fprintf(c.stdout, "LAN:     %s\n", strings.Join(status.LAN, ", "))
 
 	return exitOK
+}
+
+// serviceManagerView prints what the service manager says of a worker that
+// did not answer on its admin socket, then returns code.
+func (c *cli) serviceManagerView(code int) int {
+	svc, err := c.service()
+	if err != nil {
+		return c.fail(err)
+	}
+
+	status, err := svc.Status(c.ctx)
+
+	switch {
+	case errors.Is(err, service.ErrNotInstalled):
+		fmt.Fprintln(c.stderr, "service manager: not installed")
+	case err != nil:
+		fmt.Fprintf(c.stderr, "service manager: %v\n", err)
+	case status.PID > 0:
+		fmt.Fprintf(c.stderr, "service manager: %s, pid %d\n", status.State, status.PID)
+	default:
+		fmt.Fprintf(c.stderr, "service manager: %s\n", status.State)
+	}
+
+	return code
 }
 
 func remoteLine(remote admin.Remote) string {
@@ -491,7 +547,7 @@ func (c *cli) awaitPairCode(client adminClient) int {
 		switch {
 		case err == nil:
 			fmt.Fprintf(c.stdout, "Pair code: %s\n", code)
-			fmt.Fprintln(c.stdout, "Open the Watchools app > Add source > Watchools Sunucusu and enter it.")
+			fmt.Fprintln(c.stdout, "Open the Watchools app > Add source > Watchools Server and enter it.")
 
 			return exitOK
 		case errors.Is(err, admin.ErrNotPairing):
@@ -590,11 +646,23 @@ func (c *cli) addRoot(dir string) int {
 
 	dir = filepath.Clean(dir)
 
-	return c.rewrite(func(settings *service.Settings) (bool, error) {
-		if slices.ContainsFunc(settings.Roots, func(root string) bool { return filepath.Clean(root) == dir }) {
-			fmt.Fprintf(c.stdout, "%s is already a root\n", dir)
+	resolved, err := service.ResolveRoot(dir)
+	if err != nil {
+		return c.fail(err)
+	}
 
-			return false, nil
+	return c.rewrite(func(settings *service.Settings) (bool, error) {
+		for _, root := range settings.Roots {
+			same, err := sameRoot(root, resolved)
+			if err != nil {
+				return false, err
+			}
+
+			if same {
+				fmt.Fprintf(c.stdout, "%s is already a root\n", dir)
+
+				return false, nil
+			}
 		}
 
 		settings.Roots = append(slices.Clone(settings.Roots), dir)
@@ -606,10 +674,24 @@ func (c *cli) addRoot(dir string) int {
 func (c *cli) removeRoot(dir string) int {
 	dir = filepath.Clean(dir)
 
+	resolved, err := service.ResolveRoot(dir)
+	if err != nil {
+		return c.fail(err)
+	}
+
 	return c.rewrite(func(settings *service.Settings) (bool, error) {
-		kept := slices.DeleteFunc(slices.Clone(settings.Roots), func(root string) bool {
-			return filepath.Clean(root) == dir
-		})
+		kept := make([]string, 0, len(settings.Roots))
+
+		for _, root := range settings.Roots {
+			same, err := sameRoot(root, resolved)
+			if err != nil {
+				return false, err
+			}
+
+			if !same {
+				kept = append(kept, root)
+			}
+		}
 
 		if len(kept) == len(settings.Roots) {
 			return false, fmt.Errorf("%s is not a root", dir)
@@ -619,6 +701,17 @@ func (c *cli) removeRoot(dir string) int {
 
 		return true, nil
 	})
+}
+
+// sameRoot reports whether a stored root names the folder resolved names,
+// compared in the form an install stores, so an alias or a symlink matches.
+func sameRoot(root string, resolved string) (bool, error) {
+	stored, err := service.ResolveRoot(root)
+	if err != nil {
+		return false, err
+	}
+
+	return stored == resolved, nil
 }
 
 // checkRoot refuses a root the worker could not serve. Whether a Windows
@@ -779,9 +872,16 @@ func (c *cli) selfUpdate(args []string) int {
 		return code
 	}
 
+	// The installed binary is what the service runs, wherever this copy is.
+	target, err := c.installedBinary()
+	if err != nil {
+		return c.fail(err)
+	}
+
 	result, err := c.update(c.ctx, update.Options{
 		Version: *release,
 		Check:   *check,
+		Target:  target,
 	})
 
 	switch {
@@ -800,6 +900,22 @@ func (c *cli) selfUpdate(args []string) int {
 	fmt.Fprintf(c.stdout, "Updated %s -> %s.\n", result.From, result.To)
 
 	return c.restartAfterUpdate()
+}
+
+// installedBinary is the binary the installed service runs, empty when none
+// is installed, which update reads as this executable.
+func (c *cli) installedBinary() (string, error) {
+	svc, err := c.service()
+	if err != nil {
+		return "", err
+	}
+
+	binary, err := svc.Binary(c.ctx)
+	if errors.Is(err, service.ErrNotInstalled) {
+		return "", nil
+	}
+
+	return binary, err
 }
 
 func (c *cli) restartAfterUpdate() int {

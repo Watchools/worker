@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -88,6 +89,10 @@ type Service interface {
 	// WriteSettings rewrites exactly what Install wrote for settings and
 	// restarts the service.
 	WriteSettings(ctx context.Context, settings Settings) error
+
+	// Binary is the path of the binary the installed service runs, which an
+	// update replaces; ErrNotInstalled when there is none.
+	Binary(ctx context.Context) (string, error)
 }
 
 // Result is how a command ended.
@@ -119,6 +124,12 @@ type Runner interface {
 	MkdirAll(path string, mode fs.FileMode) error
 	RemoveAll(path string) error
 	Stat(path string) (fs.FileInfo, error)
+
+	Symlink(target, link string) error
+
+	// Readlink is the target of the symlink at path; a path that is no
+	// symlink is an error, one that does not exist matches fs.ErrNotExist.
+	Readlink(path string) (string, error)
 }
 
 // NewRunner is the Runner of the real host.
@@ -193,6 +204,14 @@ func (osRunner) Stat(path string) (fs.FileInfo, error) {
 	return os.Stat(path)
 }
 
+func (osRunner) Symlink(target, link string) error {
+	return os.Symlink(target, link)
+}
+
+func (osRunner) Readlink(path string) (string, error) {
+	return os.Readlink(path)
+}
+
 // replace writes path.new with fill, then renames it over path, so a reader
 // sees the old file or the new one and never half of one.
 func replace(path string, mode fs.FileMode, fill func(io.Writer) error) error {
@@ -231,6 +250,9 @@ type host struct {
 	// hasTool reports whether the service will find a command (ffprobe,
 	// cloudflared) on its PATH.
 	hasTool func(name string) bool
+	// writable reports whether this user may create a file in dir, which
+	// is false for a dir that does not exist (macOS only).
+	writable func(dir string) bool
 	// systemd is true when systemd runs this Linux host.
 	systemd bool
 }
@@ -442,6 +464,23 @@ func absoluteRoots(runner Runner, roots []string, home string, warnMissing bool,
 	return resolved, nil
 }
 
+// ResolveRoot is path in the form an install stores a root: absolute, ~
+// expanded against this user's home and, when it exists, symlink-free. Two
+// paths naming one folder resolve alike, so a CLI compares roots by it.
+func ResolveRoot(path string) (string, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", fmt.Errorf("root %s: home directory: %w", path, err)
+	}
+
+	resolved, err := absoluteRoots(osRunner{}, []string{path}, home, false, io.Discard)
+	if err != nil {
+		return "", err
+	}
+
+	return resolved[0], nil
+}
+
 // warnMissingTools names the optional tools the service will not find.
 func warnMissingTools(h host, ffprobeHint, cloudflaredHint string, log io.Writer) {
 	if !h.hasTool("ffprobe") {
@@ -526,8 +565,18 @@ func (l *launchd) planInstall(ctx context.Context, want Settings, log io.Writer,
 	}
 
 	// 2. Settle every input before anything changes.
-	installed, err := l.installedSettings(ctx)
-	if err != nil {
+	agent, err := l.readAgent()
+
+	var (
+		installed *Settings
+		extras    agentExtras
+	)
+
+	switch {
+	case err == nil:
+		installed = &agent.settings
+		extras = agent.extras
+	case !errors.Is(err, ErrNotInstalled):
 		return nil, err
 	}
 
@@ -558,10 +607,58 @@ func (l *launchd) planInstall(ctx context.Context, want Settings, log io.Writer,
 		plan.copyBinary(l.host.executable, l.paths.binary)
 	}
 
-	l.writeAgent(plan, settings)
+	l.planLink(plan, log)
+	l.writeAgent(plan, settings, extras)
 	plan.command("launchctl", "bootstrap", l.domain(), l.paths.plist)
 
 	return plan, nil
+}
+
+func (l *launchd) link() string {
+	return darwinLinkDir + "/" + serviceName
+}
+
+// planLink links the binary into /usr/local/bin, on a shell's default PATH.
+// An entry there that is not this worker's link is left alone, and where the
+// link cannot be made the owner gets the PATH line to add instead.
+func (l *launchd) planLink(plan *planner, log io.Writer) {
+	target, err := l.runner.Readlink(l.link())
+
+	switch {
+	case err == nil && target == l.paths.binary:
+		return
+	case err == nil || !errors.Is(err, fs.ErrNotExist):
+		fmt.Fprintf(log, "note: %s is not this worker's link, so it is left as it is; to run watchools-worker "+
+			"from a shell, add this line to your shell profile: %s\n", l.link(), darwinPathHint)
+
+		return
+	case !l.host.writable(darwinLinkDir):
+		fmt.Fprintf(log, "note: %s is not writable here, so watchools-worker is not linked onto your PATH; add "+
+			"this line to your shell profile: %s\n", darwinLinkDir, darwinPathHint)
+
+		return
+	}
+
+	plan.add("ln -s "+l.paths.binary+" "+l.link(), func(context.Context) error {
+		if err := l.runner.Symlink(l.paths.binary, l.link()); err != nil {
+			return fmt.Errorf("link the binary: %w", err)
+		}
+
+		return nil
+	})
+}
+
+// unlink removes the /usr/local/bin link when it is this worker's; anything
+// else there, or a link it cannot read, is not the install's to remove.
+func (l *launchd) unlink(plan *planner) {
+	plan.add("", func(context.Context) error {
+		target, err := l.runner.Readlink(l.link())
+		if err != nil || target != l.paths.binary {
+			return nil
+		}
+
+		return l.runner.RemoveAll(l.link())
+	})
 }
 
 func (l *launchd) requireGUISession(ctx context.Context, log io.Writer, dryRun bool) error {
@@ -587,18 +684,51 @@ func (l *launchd) requireGUISession(ctx context.Context, log io.Writer, dryRun b
 	return refusal
 }
 
-// installedSettings reads the installed agent, nil when there is none.
-func (l *launchd) installedSettings(ctx context.Context) (*Settings, error) {
-	settings, err := l.ReadSettings(ctx)
-	if errors.Is(err, ErrNotInstalled) {
-		return nil, nil
+// installedAgent is what the installed plist runs.
+type installedAgent struct {
+	binary   string
+	settings Settings
+	extras   agentExtras
+}
+
+// readAgent reads the installed plist; ErrNotInstalled when there is none.
+func (l *launchd) readAgent() (installedAgent, error) {
+	data, err := l.runner.ReadFile(l.paths.plist)
+	if errors.Is(err, fs.ErrNotExist) {
+		return installedAgent{}, ErrNotInstalled
 	}
 
 	if err != nil {
-		return nil, err
+		return installedAgent{}, fmt.Errorf("read %s: %w", l.paths.plist, err)
 	}
 
-	return &settings, nil
+	plist, err := parsePlist(data)
+	if err != nil {
+		return installedAgent{}, fmt.Errorf("%s: %w", l.paths.plist, err)
+	}
+
+	if len(plist.args) == 0 {
+		return installedAgent{}, fmt.Errorf("%s: empty ProgramArguments", l.paths.plist)
+	}
+
+	settings, err := parseRunArgs(plist.args[1:])
+	if err != nil {
+		return installedAgent{}, fmt.Errorf("%s: %w", l.paths.plist, err)
+	}
+
+	// The installer writes PATH itself.
+	env := slices.DeleteFunc(plist.env, func(variable envVar) bool {
+		return variable.key == "PATH"
+	})
+
+	return installedAgent{
+		binary:   plist.args[0],
+		settings: settings,
+		extras: agentExtras{
+			args: extraRunArgs(plist.args[1:]),
+			env:  env,
+		},
+	}, nil
 }
 
 func (l *launchd) createMissing(plan *planner, roots []string) {
@@ -644,15 +774,22 @@ func (l *launchd) loaded(ctx context.Context) (bool, error) {
 	return result.ExitCode == 0, nil
 }
 
-func (l *launchd) writeAgent(plan *planner, settings Settings) {
-	plist := renderPlist(l.paths, settings)
-	plan.write(l.paths.plist, plist, 0o644, plist)
+// writeAgent writes the plist; a dry run shows it with the environment
+// values hidden, as one of them may be the tunnel token.
+func (l *launchd) writeAgent(plan *planner, settings Settings, extras agentExtras) {
+	plan.write(
+		l.paths.plist,
+		renderPlist(l.paths, settings, extras),
+		0o644,
+		renderPlist(l.paths, settings, extras.masked()),
+	)
 	plan.command("plutil", "-lint", "-s", l.paths.plist)
 }
 
 func (l *launchd) Uninstall(ctx context.Context, purge bool) error {
 	plan := &planner{runner: l.runner}
 	l.stop(plan)
+	l.unlink(plan)
 	plan.remove(l.paths.plist)
 	plan.remove(l.paths.binDir)
 
@@ -756,31 +893,29 @@ func (l *launchd) Logs(ctx context.Context, w io.Writer, follow bool) error {
 }
 
 func (l *launchd) ReadSettings(context.Context) (Settings, error) {
-	data, err := l.runner.ReadFile(l.paths.plist)
-	if errors.Is(err, fs.ErrNotExist) {
-		return Settings{}, ErrNotInstalled
-	}
-
+	agent, err := l.readAgent()
 	if err != nil {
-		return Settings{}, fmt.Errorf("read %s: %w", l.paths.plist, err)
+		return Settings{}, err
 	}
 
-	args, err := parsePlistArgs(data)
-	if err != nil {
-		return Settings{}, fmt.Errorf("%s: %w", l.paths.plist, err)
-	}
-
-	if len(args) == 0 {
-		return Settings{}, fmt.Errorf("%s: empty ProgramArguments", l.paths.plist)
-	}
-
-	return parseRunArgs(args[1:])
+	return agent.settings, nil
 }
 
-// WriteSettings rewrites the plist and reloads the agent: a kickstart would
-// keep the ProgramArguments launchd loaded before.
+func (l *launchd) Binary(context.Context) (string, error) {
+	agent, err := l.readAgent()
+	if err != nil {
+		return "", err
+	}
+
+	return agent.binary, nil
+}
+
+// WriteSettings rewrites the plist, keeping what the owner added to it, and
+// reloads the agent: a kickstart would keep the ProgramArguments launchd
+// loaded before.
 func (l *launchd) WriteSettings(ctx context.Context, settings Settings) error {
-	if err := requireInstalled(l.runner, l.paths.plist); err != nil {
+	agent, err := l.readAgent()
+	if err != nil {
 		return err
 	}
 
@@ -796,7 +931,7 @@ func (l *launchd) WriteSettings(ctx context.Context, settings Settings) error {
 	settings.Roots = roots
 
 	plan := &planner{runner: l.runner}
-	l.writeAgent(plan, settings)
+	l.writeAgent(plan, settings, agent.extras)
 	l.stop(plan)
 	plan.command("launchctl", "bootstrap", l.domain(), l.paths.plist)
 
@@ -1170,6 +1305,16 @@ func (s *systemd) Logs(ctx context.Context, w io.Writer, follow bool) error {
 	}
 
 	return s.runner.Stream(ctx, w, "journalctl", args...)
+}
+
+// Binary is the installed binary, which an install without systemd places
+// too.
+func (s *systemd) Binary(context.Context) (string, error) {
+	if err := requireInstalled(s.runner, linuxBinary); err != nil {
+		return "", err
+	}
+
+	return linuxBinary, nil
 }
 
 func (s *systemd) ReadSettings(context.Context) (Settings, error) {

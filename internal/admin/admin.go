@@ -20,6 +20,11 @@ import (
 // SocketName is the admin socket's file name inside its directory.
 const SocketName = "admin.sock"
 
+// WindowsServiceName is the Windows service that runs the worker as its
+// virtual account NT SERVICE\WatchoolsWorker; the admin pipe grants that
+// account's SID, and the service package registers the service under it.
+const WindowsServiceName = "WatchoolsWorker"
+
 const (
 	readHeaderTimeout = 10 * time.Second
 	maxBody           = 64 << 10
