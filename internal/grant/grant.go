@@ -29,9 +29,17 @@ var (
 // Slack is the clock skew tolerated on both iat and exp.
 const Slack = 30 * time.Second
 
+const payloadVersion = 1
+
+// Kind says what a grant opens.
+type Kind string
+
 const (
-	payloadVersion = 1
-	kindFile       = "file"
+	// KindFile opens the file itself; its claims carry no Play.
+	KindFile Kind = "file"
+	// KindStream opens the file as the backend's Play says; its claims
+	// always carry a valid Play.
+	KindStream Kind = "stream"
 )
 
 // encoding is RFC 4648 base64url without padding; Strict rejects the
@@ -51,11 +59,14 @@ type Claims struct {
 	Item     int64  `json:"item"`
 	PathHash string `json:"path_hash"`
 	Rev      int    `json:"rev"`
-	Kind     string `json:"kind"`
+	Kind     Kind   `json:"kind"`
 	// IAT and EXP are unix seconds on the cloud's clock.
 	IAT int64  `json:"iat"`
 	EXP int64  `json:"exp"`
 	JTI string `json:"jti"`
+	// Play is the decoded play claim: non-nil exactly when Kind is
+	// KindStream, nil for KindFile.
+	Play *Play `json:"play,omitempty"`
 }
 
 // Verifier checks grants against the pinned cloud keys and remembers every
@@ -163,12 +174,16 @@ func (v *Verifier) checkClaims(claims Claims) error {
 	switch {
 	case claims.V != payloadVersion:
 		return fmt.Errorf("%w: version %d", ErrMalformed, claims.V)
-	case claims.Kind != kindFile:
+	case claims.Kind != KindFile && claims.Kind != KindStream:
 		return fmt.Errorf("%w: kind %q", ErrMalformed, claims.Kind)
 	case claims.JTI == "" || claims.Folder == "" || claims.PathHash == "" || claims.EXP < claims.IAT:
 		return fmt.Errorf("%w: missing or inconsistent claims", ErrMalformed)
 	case claims.Wid != v.workerID:
 		return ErrWorker
+	}
+
+	if err := checkPlay(claims); err != nil {
+		return err
 	}
 
 	now := v.now()
@@ -177,6 +192,25 @@ func (v *Verifier) checkClaims(claims Claims) error {
 	}
 
 	return nil
+}
+
+// checkPlay holds a play claim to its kind: a stream grant needs a valid
+// one, and a file grant must not carry one, so a file session never runs on
+// a decision nobody checked.
+func checkPlay(claims Claims) error {
+	if claims.Kind == KindFile {
+		if claims.Play != nil {
+			return fmt.Errorf("%w: file grant with a play", ErrMalformed)
+		}
+
+		return nil
+	}
+
+	if claims.Play == nil {
+		return fmt.Errorf("%w: stream grant without a play", ErrMalformed)
+	}
+
+	return claims.Play.validate()
 }
 
 // spend records claims.JTI and drops the jtis of grants that can no longer
