@@ -97,6 +97,9 @@ type Session struct {
 	userAgent string
 	url       string
 	expires   time.Time
+	// stopExpiry disarms the expiry timer, which holds the session and so
+	// its credential; Relay.mu guards setting it.
+	stopExpiry func() bool
 }
 
 // ID is the session's internal id, the only name a log line may use.
@@ -166,13 +169,19 @@ type Config struct {
 // It is safe for concurrent use.
 type Relay struct {
 	verifier *grant.Verifier
+	// client fetches the M3U guide, which may live on any public host; bound
+	// fetches the api and playlist routes, which never leave the grant's host.
 	client   *http.Client
+	bound    *http.Client
 	now      func() time.Time
 	log      *log.Logger
 	base     func(r *http.Request) string
 	live     LiveHandler
 	maxBytes int64
 	timeout  time.Duration
+	// afterFunc arms a session's expiry and returns its stop; tests replace
+	// time.AfterFunc here.
+	afterFunc func(d time.Duration, fire func()) func() bool
 
 	mu      sync.Mutex
 	byToken map[string]*Session
@@ -183,13 +192,17 @@ func New(config Config) *Relay {
 	r := &Relay{
 		verifier: config.Verifier,
 		client:   config.Policy.Client(),
+		bound:    config.Policy.BoundClient(),
 		now:      config.Now,
 		log:      config.Logger,
 		base:     config.Base,
 		live:     config.Live,
 		maxBytes: MaxBytes,
 		timeout:  Timeout,
-		byToken:  map[string]*Session{},
+		afterFunc: func(d time.Duration, fire func()) func() bool {
+			return time.AfterFunc(d, fire).Stop
+		},
+		byToken: map[string]*Session{},
 	}
 
 	if r.now == nil {
@@ -443,9 +456,29 @@ func (r *Relay) store(session *Session, now time.Time) {
 	}
 
 	r.byToken[session.token] = session
+	session.stopExpiry = r.afterFunc(session.expires.Sub(now), func() { r.expire(session) })
 	r.mu.Unlock()
 
 	r.ended(dropped)
+}
+
+// expire ends session at its expiry, so an abandoned one does not keep its
+// login in memory until some later request finds it.
+func (r *Relay) expire(session *Session) {
+	r.mu.Lock()
+
+	current := r.byToken[session.token] == session
+	if current {
+		delete(r.byToken, session.token)
+	}
+
+	r.mu.Unlock()
+
+	if current {
+		r.ended([]*Session{
+			session,
+		})
+	}
 }
 
 // find returns the live session for token; an expired one is dropped.
@@ -471,10 +504,11 @@ func (r *Relay) find(token string) (*Session, bool) {
 	return session, ok
 }
 
-// ended tells the live handler, outside the table lock, since stopping an
-// upstream may wait.
+// ended disarms each session's expiry and tells the live handler, outside the
+// table lock, since stopping an upstream may wait.
 func (r *Relay) ended(sessions []*Session) {
 	for _, session := range sessions {
+		session.stopExpiry()
 		r.live.End(session)
 		r.log.Printf("Relay session %s ended.", session.id)
 	}
@@ -540,7 +574,7 @@ func (r *Relay) api(w http.ResponseWriter, req *http.Request, session *Session) 
 		return
 	}
 
-	r.fetch(w, req, session, "api", target)
+	r.fetch(w, req, session, r.bound, "api", target)
 }
 
 // apiTarget is the panel URL for a path such as
@@ -578,7 +612,7 @@ func (r *Relay) playlist(w http.ResponseWriter, req *http.Request, session *Sess
 	}
 
 	target := *session.base
-	r.fetch(w, req, session, "playlist", &target)
+	r.fetch(w, req, session, r.bound, "playlist", &target)
 }
 
 func (r *Relay) guide(w http.ResponseWriter, req *http.Request, session *Session) {
@@ -589,13 +623,20 @@ func (r *Relay) guide(w http.ResponseWriter, req *http.Request, session *Session
 	}
 
 	target := *session.guide
-	r.fetch(w, req, session, "guide", &target)
+	r.fetch(w, req, session, r.client, "guide", &target)
 }
 
-// fetch streams target to w under the dial policy, the byte cap and the
-// deadline. A failure answers its code and logs the route and the code,
-// never the error itself: a url.Error carries the URL, login included.
-func (r *Relay) fetch(w http.ResponseWriter, req *http.Request, session *Session, route string, target *url.URL) {
+// fetch streams target to w through client, under the dial policy, the byte
+// cap and the deadline. A failure answers its code and logs the route and the
+// code, never the error itself: a url.Error carries the URL, login included.
+func (r *Relay) fetch(
+	w http.ResponseWriter,
+	req *http.Request,
+	session *Session,
+	client *http.Client,
+	route string,
+	target *url.URL,
+) {
 	// 1. Build the upstream request from nothing the client sent but the
 	// method, so no header of the browser reaches the provider.
 	ctx, cancel := context.WithTimeout(req.Context(), r.timeout)
@@ -613,7 +654,7 @@ func (r *Relay) fetch(w http.ResponseWriter, req *http.Request, session *Session
 	}
 
 	// 2. Fetch; refuse a status or a declared length the relay will not pass.
-	resp, err := r.client.Do(upstream)
+	resp, err := client.Do(upstream)
 	if err != nil {
 		status, code := fetchError(ctx, err)
 		r.fail(w, session, route, status, code)
@@ -670,6 +711,8 @@ func fetchError(ctx context.Context, err error) (int, string) {
 		return http.StatusForbidden, "blocked_address"
 	case errors.Is(err, ErrRefusedRequest):
 		return http.StatusForbidden, "refused_request"
+	case errors.Is(err, ErrBlockedRedirect):
+		return http.StatusForbidden, "blocked_redirect"
 	case errors.Is(err, ErrTooManyRedirects):
 		return http.StatusBadGateway, "too_many_redirects"
 	case errors.Is(ctx.Err(), context.DeadlineExceeded):

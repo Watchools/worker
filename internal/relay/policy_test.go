@@ -18,6 +18,10 @@ import (
 // a public host; nothing is ever dialed there.
 const publicIP = "93.184.216.34"
 
+// otherPublicIP is a second public host, told apart from publicIP in the
+// dial record.
+const otherPublicIP = "93.184.216.35"
+
 // fakeNet resolves names from a table and dials every allowed address to
 // one httptest listener, recording what the policy asked for.
 type fakeNet struct {
@@ -282,6 +286,108 @@ func TestTheClientFollowsAtMostThreeRedirects(t *testing.T) {
 
 	if _, err := get(t, client, "http://public.example.test/hop/4"); !errors.Is(err, ErrTooManyRedirects) {
 		t.Fatalf("four redirects: err = %v, want ErrTooManyRedirects", err)
+	}
+}
+
+func TestPolicyJudgesAnEmbeddedIPv4AsTheIPv4ItCarries(t *testing.T) {
+	cases := []struct {
+		addr     string
+		allowed  bool
+		allowLAN bool
+	}{
+		// NAT64 well-known prefix, the IPv4 in the last 32 bits.
+		{addr: "64:ff9b::c0a8:101", allowed: false, allowLAN: true},
+		{addr: "64:ff9b::7f00:1", allowed: false, allowLAN: true},
+		{addr: "64:ff9b::a9fe:a9fe", allowed: false, allowLAN: true},
+		{addr: "64:ff9b::e000:1", allowed: false, allowLAN: false},
+		{addr: "64:ff9b::c0a8:101%en0", allowed: false, allowLAN: true},
+		{addr: "64:ff9b::5db8:d822", allowed: true, allowLAN: true},
+		// NAT64 local-use prefix: a translator on the operator's own network,
+		// whatever IPv4 it carries.
+		{addr: "64:ff9b:1::c0a8:101", allowed: false, allowLAN: true},
+		{addr: "64:ff9b:1:c0a8:1:100::", allowed: false, allowLAN: true},
+		{addr: "64:ff9b:1::5db8:d822", allowed: false, allowLAN: true},
+		// 6to4, the IPv4 in bits 16 to 48.
+		{addr: "2002:c0a8:101::1", allowed: false, allowLAN: true},
+		{addr: "2002:a00:1::", allowed: false, allowLAN: true},
+		{addr: "2002:ffff:ffff::1", allowed: false, allowLAN: false},
+		{addr: "2002:5db8:d822::1", allowed: true, allowLAN: true},
+		// IPv4-compatible, ::a.b.c.d.
+		{addr: "::192.168.1.1", allowed: false, allowLAN: true},
+		{addr: "::10.0.0.1", allowed: false, allowLAN: true},
+		{addr: "::" + publicIP, allowed: true, allowLAN: true},
+	}
+
+	for _, c := range cases {
+		addr := netip.MustParseAddr(c.addr)
+
+		if got := (Policy{}).Allows(addr); got != c.allowed {
+			t.Errorf("Allows(%s) = %t, want %t", c.addr, got, c.allowed)
+		}
+
+		if got := (Policy{AllowLAN: true}).Allows(addr); got != c.allowLAN {
+			t.Errorf("relay-allow-lan Allows(%s) = %t, want %t", c.addr, got, c.allowLAN)
+		}
+	}
+
+	// :: and ::1 keep their own verdicts rather than reading as 0.0.0.0/8.
+	if (Policy{}).Allows(netip.MustParseAddr("::1")) || !(Policy{AllowLAN: true}).Allows(netip.MustParseAddr("::1")) {
+		t.Error("::1 lost its loopback verdict")
+	}
+}
+
+// redirectingUpstream redirects /to-other to another public host and
+// /to-same to a path on the host it was asked on.
+func redirectingUpstream(t *testing.T) *httptest.Server {
+	t.Helper()
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/to-other":
+			http.Redirect(w, r, "http://other.example.test/end", http.StatusFound)
+		case "/to-same":
+			http.Redirect(w, r, "/end", http.StatusFound)
+		case "/to-https":
+			http.Redirect(w, r, "https://public.example.test/end", http.StatusFound)
+		default:
+			_, _ = io.WriteString(w, "end")
+		}
+	}))
+	t.Cleanup(upstream.Close)
+
+	return upstream
+}
+
+func TestTheBoundClientRefusesARedirectToAnotherHost(t *testing.T) {
+	fake := newFakeNet(t, redirectingUpstream(t), map[string]string{
+		"public.example.test": publicIP,
+		"other.example.test":  otherPublicIP,
+	})
+	bound := fake.policy(false).BoundClient()
+
+	for _, path := range []string{
+		"/to-other",
+		"/to-https",
+	} {
+		if _, err := get(t, bound, "http://public.example.test"+path); !errors.Is(err, ErrBlockedRedirect) {
+			t.Fatalf("%s: err = %v, want ErrBlockedRedirect", path, err)
+		}
+	}
+
+	for _, dial := range fake.dials() {
+		if strings.HasPrefix(dial, otherPublicIP+":") {
+			t.Fatalf("dialed %v, want the bound host alone", fake.dials())
+		}
+	}
+
+	resp, err := get(t, bound, "http://public.example.test/to-same")
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("same-host redirect: %v, %v; want 200", resp, err)
+	}
+
+	resp, err = get(t, fake.policy(false).Client(), "http://public.example.test/to-other")
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("free client, cross-host redirect: %v, %v; want 200", resp, err)
 	}
 }
 

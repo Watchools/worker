@@ -682,6 +682,107 @@ func TestAnIdleChannelIsKilledAndTheSessionStartsAgain(t *testing.T) {
 	}
 }
 
+func TestAChannelStillOpeningIsNeverIdleStopped(t *testing.T) {
+	lh := newLiveHarness(t)
+	relayURL := lh.open(xtream())
+
+	// 1. The upstream holds the head back while the idle clock runs past 12 s.
+	gate := make(chan struct{})
+	lh.respond = func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-gate:
+		case <-r.Context().Done():
+			return
+		}
+
+		serveChannel(w, r)
+	}
+
+	answer := make(chan *http.Response, 1)
+
+	go func() {
+		answer <- lh.postLive(relayURL, map[string]string{"stream_id": streamID})
+	}()
+
+	eventually(t, "the upstream request", func() bool { return len(lh.seen()) == 1 })
+
+	lh.advance(LiveIdleAfter + time.Second)
+	lh.handle.sweep()
+	close(gate)
+
+	resp := <-answer
+	assertStatus(t, resp, http.StatusOK)
+
+	run := lh.lastRun()
+
+	// 2. Once open, the channel idles out 12 s after the open, as any other.
+	lh.advance(LiveIdleAfter - time.Second)
+	lh.handle.sweep()
+
+	if run.wasKilled() {
+		t.Fatal("a channel was idle-stopped less than 12 s after it opened")
+	}
+
+	lh.advance(time.Second)
+	lh.handle.sweep()
+
+	if !run.wasKilled() {
+		t.Fatal("an open channel idle for 12 s still runs")
+	}
+}
+
+func TestAVariantWaitingForItsFirstSegmentKeepsTheChannel(t *testing.T) {
+	lh := newLiveHarness(t)
+	_, hlsURL, run := lh.startChannel()
+	lh.handle.wait = 5 * time.Second
+
+	variant := make(chan *http.Response, 1)
+
+	go func() {
+		variant <- lh.do(http.MethodGet, strings.TrimSuffix(hlsURL, "master.m3u8")+"index.m3u8")
+	}()
+
+	eventually(t, "the variant wait", func() bool {
+		lh.handle.mu.Lock()
+		defer lh.handle.mu.Unlock()
+
+		for _, state := range lh.handle.sessions {
+			if state.current != nil && state.busy > 0 {
+				return true
+			}
+		}
+
+		return false
+	})
+
+	lh.advance(LiveIdleAfter + time.Second)
+	lh.handle.sweep()
+
+	if run.wasKilled() {
+		t.Fatal("a channel was idle-stopped while a variant waited for its first segment")
+	}
+
+	run.writeSegment(t, 1)
+	assertStatus(t, <-variant, http.StatusOK)
+
+	lh.advance(LiveIdleAfter)
+	lh.handle.sweep()
+
+	if !run.wasKilled() {
+		t.Fatal("a channel idle for 12 s after its last answer still runs")
+	}
+}
+
+func TestAnIdleStopNamesItsOwnCode(t *testing.T) {
+	ctx, cancel := context.WithCancelCause(context.Background())
+	cancel(errIdle)
+
+	if failure := openError(&channel{ctx: ctx}, context.Canceled); failure.code != "live_idle" ||
+		failure.status != http.StatusConflict {
+		t.Fatalf("idle stop = %d %s, want 409 live_idle", failure.status, failure.code)
+	}
+}
+
 func TestDeleteLiveAndTheSessionEndStopTheChannel(t *testing.T) {
 	lh := newLiveHarness(t)
 	relayURL, hlsURL, run := lh.startChannel()

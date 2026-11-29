@@ -675,6 +675,52 @@ func TestAGuideOnAPrivateHostIsBlocked(t *testing.T) {
 	}
 }
 
+func TestTheAPIAndPlaylistRoutesStayOnTheBoundHost(t *testing.T) {
+	h := newHarness(t)
+	xtreamURL := h.open(xtream())
+	m3uURL := h.open(m3u("http://epg.example.test/guide.xml"))
+
+	h.respond = func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Host == "panel.example.test:8080" && r.URL.Query().Get("hop") == "same":
+			http.Redirect(w, r, "/c"+r.URL.Path, http.StatusFound)
+		case r.Host == "panel.example.test:8080" && !strings.HasPrefix(r.URL.Path, "/c/"):
+			http.Redirect(w, r, "http://epg.example.test/elsewhere", http.StatusFound)
+		default:
+			_, _ = io.WriteString(w, "from "+r.Host+r.URL.Path)
+		}
+	}
+
+	assertError(t, h.do(http.MethodGet, api(xtreamURL, "player_api.php")), http.StatusForbidden, "blocked_redirect")
+	assertError(t, h.do(http.MethodGet, m3uURL+"/playlist"), http.StatusForbidden, "blocked_redirect")
+
+	for _, req := range h.seen() {
+		if req.host == "epg.example.test" {
+			t.Fatalf("a bound route followed a redirect to %s", req.host)
+		}
+	}
+
+	same := h.do(http.MethodGet, api(xtreamURL, "player_api.php?hop=same"))
+	assertStatus(t, same, http.StatusOK)
+
+	if body := readAll(t, same); body != "from panel.example.test:8080/c/player_api.php" {
+		t.Fatalf("same-host redirect body = %q", body)
+	}
+
+	// The guide may live anywhere public, so its redirects stay free.
+	h.respond = func(w http.ResponseWriter, r *http.Request) {
+		if r.Host == "epg.example.test" {
+			http.Redirect(w, r, "http://panel.example.test:8080/c/guide.xml", http.StatusFound)
+
+			return
+		}
+
+		_, _ = io.WriteString(w, "guide")
+	}
+
+	assertStatus(t, h.do(http.MethodGet, m3uURL+"/guide"), http.StatusOK)
+}
+
 func TestAnUpstreamErrorIsNamedNotForwarded(t *testing.T) {
 	h := newHarness(t)
 	relayURL := h.open(xtream())
@@ -776,6 +822,93 @@ func TestASessionLastsSixHours(t *testing.T) {
 
 	if calls := h.live.recorded(); len(calls) != 1 || !strings.HasPrefix(calls[0], "end ") {
 		t.Fatalf("live calls = %v, want one end for the expired session", calls)
+	}
+}
+
+// fakeTimers stands in for time.AfterFunc: a test fires a timer itself.
+type fakeTimers struct {
+	mu     sync.Mutex
+	timers []*fakeTimer
+}
+
+type fakeTimer struct {
+	after   time.Duration
+	fire    func()
+	stopped bool
+}
+
+func (f *fakeTimers) afterFunc(d time.Duration, fire func()) func() bool {
+	timer := &fakeTimer{after: d, fire: fire}
+
+	f.mu.Lock()
+	f.timers = append(f.timers, timer)
+	f.mu.Unlock()
+
+	return func() bool {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+
+		stopped := !timer.stopped
+		timer.stopped = true
+
+		return stopped
+	}
+}
+
+func (f *fakeTimers) all() []*fakeTimer {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	return append([]*fakeTimer{}, f.timers...)
+}
+
+func (f *fakeTimers) isStopped(timer *fakeTimer) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	return timer.stopped
+}
+
+func TestAnAbandonedSessionIsPurgedAtItsExpiry(t *testing.T) {
+	h := newHarness(t)
+	timers := &fakeTimers{}
+	h.relay.afterFunc = timers.afterFunc
+
+	h.open(xtream())
+
+	armed := timers.all()
+	if len(armed) != 1 || armed[0].after != SessionLifetime {
+		t.Fatalf("timers = %+v, want one at the session lifetime", armed)
+	}
+
+	// No request comes; the expiry alone drops the session and its login.
+	h.advance(SessionLifetime)
+	armed[0].fire()
+
+	h.relay.mu.Lock()
+	left := len(h.relay.byToken)
+	h.relay.mu.Unlock()
+
+	if left != 0 {
+		t.Fatalf("%d sessions left after the expiry", left)
+	}
+
+	if calls := h.live.recorded(); len(calls) != 1 || !strings.HasPrefix(calls[0], "end ") {
+		t.Fatalf("live calls = %v, want one end for the expired session", calls)
+	}
+
+	// A session that ends first stops its timer, so the timer holds no login.
+	relayURL := h.open(xtream())
+	assertStatus(t, h.do(http.MethodDelete, relayURL), http.StatusNoContent)
+
+	if armed = timers.all(); len(armed) != 2 || !timers.isStopped(armed[1]) {
+		t.Fatal("DELETE left the session's expiry timer armed")
+	}
+
+	armed[1].fire()
+
+	if calls := h.live.recorded(); len(calls) != 2 {
+		t.Fatalf("live calls = %v, want no second end from a stopped timer", calls)
 	}
 }
 

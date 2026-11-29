@@ -197,6 +197,13 @@ Relay fetches (worker side):
 - Each answer is streamed through with its `Content-Type`, capped at 64 MiB and 30 s: 502 `too_large` for a declared
   length over the cap (a stream that passes it is cut), 504 `upstream_timeout`, 502 `upstream_status` for a non-2xx
   answer (its body is not forwarded), 502 `too_many_redirects`, 502 `upstream_unreachable`.
+- NAT64 (`64:ff9b::/96`), 6to4 (`2002::/16`) and IPv4-compatible addresses are judged by the IPv4 inside them as well;
+  NAT64 local-use (`64:ff9b:1::/48`) counts as a local network.
+- The `api` and `playlist` routes stay on the grant's bound scheme, host and port: a redirect off it answers 403
+  `blocked_redirect`. The `guide` and the live upstream follow redirects to any host the dial policy allows.
+- A live channel idle for 12 s (no playlist or segment request, and not still opening) stops; a later request on it
+  answers 409 `live_idle`. A relay session is dropped, its credential with it, when its 6 h expiry passes, whether or
+  not another request comes.
 - Relay log lines name the relay session's internal id and the source id only: never the token, a URL, a path, a
   host or a credential.
 

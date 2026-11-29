@@ -145,8 +145,13 @@ type liveSession struct {
 	// a replaced channel's URLs answer 404.
 	next    int
 	current *channel
-	// last is when the session's channel last had a request.
+	// last is when the session's channel last had a request, or last
+	// finished its open or a variant wait.
 	last time.Time
+	// busy counts what is still waiting on the current channel: its open
+	// (the probe head read at the channel's own rate) and variant requests
+	// waiting for the first segment. The sweep never idles a busy channel.
+	busy int
 }
 
 // NewLive builds the Live for config and empties its cache directory, since
@@ -221,6 +226,9 @@ func (l *Live) Start(w http.ResponseWriter, r *http.Request, session *Session) {
 		return
 	}
 
+	// 4. The open held the channel against the idle sweep; its idle clock
+	// starts now.
+	l.release(session, ch)
 	l.log.Printf("Relay session %s: live %d started for %s.", session.ID(), ch.n, label)
 
 	writeJSON(w, http.StatusOK, map[string]string{
@@ -386,6 +394,7 @@ func (l *Live) replace(session *Session) *channel {
 	state.next++
 	state.current = ch
 	state.last = l.now()
+	state.busy = 1
 
 	if !l.sweeping {
 		l.sweeping = true
@@ -408,11 +417,43 @@ func (l *Live) drop(session *Session, ch *channel) {
 
 	if state := l.sessions[session.ID()]; state != nil && state.current == ch {
 		state.current = nil
+		state.busy = 0
 	}
 
 	l.mu.Unlock()
 
 	_ = os.RemoveAll(ch.dir)
+}
+
+// hold marks the session's current channel ch busy, so the sweep leaves it
+// running; it reports false, and holds nothing, when ch is no longer current.
+func (l *Live) hold(session *Session, ch *channel) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	state := l.sessions[session.ID()]
+	if state == nil || state.current != ch {
+		return false
+	}
+
+	state.busy++
+
+	return true
+}
+
+// release ends one hold on ch and restarts its idle clock; a replaced ch has
+// no holds left to release.
+func (l *Live) release(session *Session, ch *channel) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	state := l.sessions[session.ID()]
+	if state == nil || state.current != ch {
+		return
+	}
+
+	state.busy--
+	state.last = l.now()
 }
 
 // touch is the session's current channel when it is number n, its idle clock
@@ -688,6 +729,12 @@ func (l *Live) run(
 // variant answers ffmpeg's playlist with its complete segments only, waiting
 // up to wait for the first one.
 func (l *Live) variant(w http.ResponseWriter, r *http.Request, session *Session, ch *channel) {
+	// The wait can outlast LiveIdleAfter on a slow channel; the request
+	// holds the channel until it answers.
+	if l.hold(session, ch) {
+		defer l.release(session, ch)
+	}
+
 	deadline := time.Now().Add(l.wait)
 
 	entries, ended := ch.playlist()
@@ -784,6 +831,8 @@ func (l *Live) sweep() bool {
 	for _, state := range l.sessions {
 		switch {
 		case state.current == nil:
+		case state.busy > 0:
+			active = append(active, state.current)
 		case now.Sub(state.last) >= LiveIdleAfter:
 			idle = append(idle, state.current)
 			state.current = nil
@@ -1025,7 +1074,9 @@ func openError(ch *channel, err error) *liveFailure {
 	switch context.Cause(ch.ctx) {
 	case errOpenTimeout:
 		return failed(http.StatusGatewayTimeout, "upstream_timeout")
-	case errReplaced, errStopped, errIdle, errClientGone, errFinished:
+	case errIdle:
+		return failed(http.StatusConflict, "live_idle")
+	case errReplaced, errStopped, errClientGone, errFinished:
 		return failed(http.StatusConflict, "replaced")
 	}
 

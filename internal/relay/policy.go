@@ -26,6 +26,9 @@ var (
 	// than GET or HEAD, a scheme other than http or https, userinfo, or a
 	// Cookie or Authorization header.
 	ErrRefusedRequest = errors.New("relay: refused request")
+	// ErrBlockedRedirect is a redirect of a host-bound fetch to another
+	// scheme, host or port than the one it started on.
+	ErrBlockedRedirect = errors.New("relay: redirect off the bound host")
 )
 
 // MaxRedirects is how many redirects one fetch follows.
@@ -46,6 +49,16 @@ var thisNetwork = netip.MustParsePrefix("0.0.0.0/8")
 
 var broadcast = netip.MustParseAddr("255.255.255.255")
 
+// The IPv6 forms that carry an IPv4 address a translator or a tunnel
+// reaches: NAT64's well-known (RFC 6052) and local-use (RFC 8215) prefixes,
+// 6to4 (RFC 3056) and the deprecated IPv4-compatible form.
+var (
+	nat64WellKnown = netip.MustParsePrefix("64:ff9b::/96")
+	nat64LocalUse  = netip.MustParsePrefix("64:ff9b:1::/48")
+	sixToFour      = netip.MustParsePrefix("2002::/16")
+	ipv4Compatible = netip.MustParsePrefix("::/96")
+)
+
 // Resolver returns the addresses of host.
 type Resolver func(ctx context.Context, host string) ([]netip.Addr, error)
 
@@ -58,7 +71,8 @@ type DialFunc func(ctx context.Context, network, address string) (net.Conn, erro
 // into the worker's network.
 type Policy struct {
 	// AllowLAN is the owner's relay-allow-lan: it opens loopback, RFC 1918,
-	// link-local, CGNAT and ULA addresses for a provider on the home network.
+	// link-local, CGNAT, ULA and NAT64 local-use addresses for a provider on
+	// the home network.
 	// Unspecified, multicast and broadcast addresses stay denied.
 	AllowLAN bool
 	// Resolve looks a host name up; nil is the system resolver.
@@ -69,10 +83,22 @@ type Policy struct {
 }
 
 // Allows reports whether a fetch may connect to addr. An IPv4-mapped IPv6
-// address is judged as the IPv4 address it carries.
+// address is judged as the IPv4 address it carries, and a NAT64 well-known,
+// 6to4 or IPv4-compatible one as itself and as the IPv4 address it carries.
+// The NAT64 local-use prefix is a local network, like ULA: where its
+// operator put the IPv4 is not knowable from the address.
 func (p Policy) Allows(addr netip.Addr) bool {
-	addr = addr.Unmap()
+	// A zone would keep the address out of every prefix check below.
+	addr = addr.Unmap().WithZone("")
 
+	if embedded, ok := embeddedIPv4(addr); ok && !p.allows(embedded) {
+		return false
+	}
+
+	return p.allows(addr)
+}
+
+func (p Policy) allows(addr netip.Addr) bool {
 	switch {
 	case !addr.IsValid(), addr.IsUnspecified(), thisNetwork.Contains(addr), addr == broadcast,
 		addr.IsMulticast(), addr.IsInterfaceLocalMulticast(), addr.IsLinkLocalMulticast():
@@ -81,7 +107,29 @@ func (p Policy) Allows(addr netip.Addr) bool {
 		return true
 	}
 
-	return !addr.IsLoopback() && !addr.IsPrivate() && !addr.IsLinkLocalUnicast() && !cgnat.Contains(addr)
+	return !addr.IsLoopback() && !addr.IsPrivate() && !addr.IsLinkLocalUnicast() && !cgnat.Contains(addr) &&
+		!nat64LocalUse.Contains(addr)
+}
+
+// embeddedIPv4 is the IPv4 address a NAT64 well-known, 6to4 or
+// IPv4-compatible address carries; ok is false for any other address. :: and
+// ::1 keep their own verdicts.
+func embeddedIPv4(addr netip.Addr) (netip.Addr, bool) {
+	if !addr.Is6() {
+		return netip.Addr{}, false
+	}
+
+	b := addr.As16()
+
+	switch {
+	case nat64WellKnown.Contains(addr),
+		ipv4Compatible.Contains(addr) && !addr.IsUnspecified() && !addr.IsLoopback():
+		return netip.AddrFrom4([4]byte(b[12:16])), true
+	case sixToFour.Contains(addr):
+		return netip.AddrFrom4([4]byte(b[2:6])), true
+	}
+
+	return netip.Addr{}, false
 }
 
 // Client is an http.Client that holds every request and redirect hop to the
@@ -89,6 +137,25 @@ func (p Policy) Allows(addr netip.Addr) bool {
 // Authorization, no proxy, no cookie jar, at most MaxRedirects redirects.
 // The caller sets the deadline through the request context.
 func (p Policy) Client() *http.Client {
+	return p.client(nil)
+}
+
+// BoundClient is Client for a fetch bound to one provider host: a redirect
+// to another scheme, host or port, compared as canonicalHost writes them, is
+// ErrBlockedRedirect, so a panel cannot send the relay elsewhere.
+func (p Policy) BoundClient() *http.Client {
+	return p.client(func(req *http.Request, via []*http.Request) error {
+		if hostOf(req.URL) != hostOf(via[0].URL) {
+			return ErrBlockedRedirect
+		}
+
+		return nil
+	})
+}
+
+// client builds the policy's client; hop, when set, judges each redirect
+// the hop count allows.
+func (p Policy) client(hop func(req *http.Request, via []*http.Request) error) *http.Client {
 	transport := &http.Transport{
 		Proxy:                 nil,
 		DialContext:           p.dialContext,
@@ -101,9 +168,13 @@ func (p Policy) Client() *http.Client {
 
 	return &http.Client{
 		Transport: guard{next: transport},
-		CheckRedirect: func(_ *http.Request, via []*http.Request) error {
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) > MaxRedirects {
 				return ErrTooManyRedirects
+			}
+
+			if hop != nil {
+				return hop(req, via)
 			}
 
 			return nil
