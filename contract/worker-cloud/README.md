@@ -1,4 +1,4 @@
-# Worker contract v1 (protocol 1)
+# Worker contract v1 (protocol 2)
 
 Canonical spec shared by the worker, the backend and the app. The backend keeps copies of the JSON files in
 `backend/tests/Fixtures/worker/`. Each `*.json` file here is one example exchange:
@@ -17,7 +17,7 @@ Base: `{api}/api/v1/worker`. Auth `worker` is the worker token (`Authorization: 
 | `POST /poll` | worker | `{protocol, version, endpoints:[{transport:"lan"\|"remote", url}], capability?, listen_port?}` | 200 `{commands:[{id, type, payload}], cloud_keys, server_time, poll_after 10, tunnel?:{token, hostname}, remote_access?:bool}` | 426 as above; 401 when the token is unknown (worker unpaired) |
 | `PUT /tree` | worker | `{roots:[{path, dirs:[string]}]}` (at most 16 roots, 2000 dirs in total) | 204 | 404 or 405 from a cloud that predates it: the worker stops sending the tree for the rest of the process |
 | `POST /commands/{id}/ack` | worker | `{status: done \| failed \| unsupported, detail?}` | 204 | |
-| `POST /index` | worker | `{folder_id, scan_id, items:[{path_hash, rel_path, size, mtime, duration?, container?, video_codec?, audio_codecs?, width?, height?}] (at most 500), done}` | 200 `{items:[{path_hash, id, revision}]}` | |
+| `POST /index` | worker | `{folder_id, scan_id, items:[{path_hash, rel_path, size, mtime, duration?, container?, video_codec?, audio_codecs?, width?, height?, bitrate?, video_profile?, bit_depth?, video_range?, frame_rate?, audio_streams?, subtitle_streams?}] (at most 500), done}` | 200 `{items:[{path_hash, id, revision}]}` | |
 | `DELETE /` | worker | | 204, no body; the worker is deleted as by the app's `DELETE /workers/{worker}` (tokens, folders, items, commands and its tunnel go with it) | 401 when the token is unknown (worker already unpaired) |
 
 Notes:
@@ -33,6 +33,21 @@ Notes:
 - `/index` upserts by `(folder_id, path_hash)`: a new row gets the next bigint id, a size or mtime change bumps
   `revision`, a reappearing tombstoned row clears `tombstoned_at` and keeps its id. `done: true` tombstones the
   folder's rows not seen in `scan_id` and stamps the folder's `last_scan_at`.
+- `/index` media facts (protocol 2) come from ffprobe and each is omitted when unknown: `bitrate` bits per second
+  of the whole file; `video_profile` ffprobe's profile name (e.g. `Main 10`); `bit_depth` from the pixel format;
+  `video_range` one of `sdr`, `hdr10` (transfer `smpte2084`), `hlg` (`arib-std-b67`), `dv` (Dolby Vision
+  configuration side data, whatever the transfer); `frame_rate` frames per second to three decimals;
+  `audio_streams` `[{index, codec, channels, language?, default}]` and `subtitle_streams`
+  `[{index, codec, language?, forced, default}]` (embedded streams only, sidecars are never uploaded). `index` is
+  ffprobe's stream index in the file, the number a stream grant names; `language` is the stream's tag, omitted when
+  absent or `und`. The video fields describe the first video stream.
+- `/poll` `capability` (protocol 2; `null` or absent from an older worker): `{os, arch, cpus,
+  encoders:[{name, codec, hw, fps_1080p}], hash_mbps, depth}`, measured once at worker start. `encoders` lists only
+  the encoders that passed a test encode (120 frames of `testsrc2` at 1920x1080, 30 fps, to `-f null`, 20 s
+  timeout) among `h264_`/`hevc_` + `videotoolbox`, `qsv`, `vaapi`, `nvenc`, `v4l2m2m`, and `libx264`, hardware
+  first; `[]` without ffmpeg. `codec` is `h264` or `hevc`, `hw` false only for `libx264`, `fps_1080p` the test
+  encode's frames per second (ffmpeg's progress figure, or frames over wall time for a run under one second).
+  `hash_mbps` is one core's sha256 throughput in MB/s; `depth` is `short`.
 - `/poll` `listen_port` (int 1 to 65535, optional) is the port the worker's LAN server actually bound, which a
   tunnel's ingress points at.
 - `/poll` endpoint transports: `lan` is `http://<private IPv4>:<port>` (or the `--advertise` value); `remote` is
@@ -115,9 +130,43 @@ Default listen `:8737`. Every response carries `Cache-Control: no-store`.
 | `GET /` | | 200 `text/html; charset=utf-8` status page: name, version, state (`connecting`, `pairing` or `paired`); the pair code (while pairing) and the roots only for a local request, otherwise a line saying to open the page on the worker's own network. Answered in every state, paired or not | |
 | `GET /v1/pairing` | | 200 `{user_code, name}` while the worker waits for approval and the request is local. Answered in every state | 404 `{error:"not_pairing"}` otherwise (no code yet, paired, or not local) |
 | `GET /v1/ping` | | 200 `{worker_id, protocol, version}` | |
-| `POST /v1/sessions` | `{grant}` | 201 `{session_url, expires_at, subtitles}`, `session_url` = `https://<remote host>/v1/s/<token>/stream` when the request Host (port and case aside) is the remote host, else `http://<request Host>/v1/s/<token>/stream`; no request header (`X-Forwarded-Proto`, `Forwarded`) ever sets the scheme. `subtitles` is `[{url, language, title}]` (`[]` when none): `url` = `<session base>/v1/s/<token>/subs/<n>` on the same origin as `session_url`, `language` a lowercase 2 or 3 letter code or null, `title` never empty (the name's title tokens, else the extension in upper case, e.g. `SRT`) | 401 `{error}` for bad signature, unknown kid, wrong wid, expired (cloud-offset clock, 30 s slack) or reused jti, `malformed_grant` for a missing claim (`folder` included); 404 for a folder and path_hash the worker did not index |
-| `GET\|HEAD /v1/s/{token}/stream` | | `http.ServeContent` through `os.OpenRoot(folder).Open(rel)`, explicit Content-Type from an extension map, strong ETag | 404 unknown or expired token; `Cache-Control: no-store` also on 404 and 416 |
+| `POST /v1/sessions` | `{grant}` | 201 `{session_url, hls_url?, expires_at, subtitles}`, `session_url` = `https://<remote host>/v1/s/<token>/stream` when the request Host (port and case aside) is the remote host, else `http://<request Host>/v1/s/<token>/stream`; no request header (`X-Forwarded-Proto`, `Forwarded`) ever sets the scheme. `hls_url` = `<session base>/v1/s/<token>/master.m3u8`, present only for a `kind: "stream"` grant whose `play.mode` is `remux` or `transcode` (a `direct` stream grant is a file session). `subtitles` is `[{url, language, title}]` (`[]` when none): the sidecars first, `url` = `<session base>/v1/s/<token>/subs/<n>` on the same origin as `session_url`, `language` a lowercase 2 or 3 letter code or null, `title` never empty (the name's title tokens, else the extension in upper case, e.g. `SRT`); then, for an HLS session, each `play.subs` index that is an embedded text subtitle (image subtitles are left out), in grant order, `url` = `<session base>/v1/s/<token>/vtt/<i>.vtt` (`i` its position among them), `language` the stream's tag or null, `title` `VTT` | 401 `{error}` for bad signature, unknown kid, wrong wid, expired (cloud-offset clock, 30 s slack) or reused jti, `malformed_grant` for a missing claim (`folder` included); 404 for a folder and path_hash the worker did not index; 409 `unknown_facts` (no probe facts, no duration, or a hardware encode without a known frame rate), `no_encoder` (no passing encoder for the video codec) or `unplayable` (an audio index that is no audio stream); 503 `busy` when every video transcode slot is taken |
+| `GET\|HEAD /v1/s/{token}/stream` | | `http.ServeContent` through `os.OpenRoot(folder).Open(rel)`, explicit Content-Type from an extension map, strong ETag; every session, a stream grant's included | 404 unknown or expired token; `Cache-Control: no-store` also on 404 and 416 |
 | `GET\|HEAD /v1/s/{token}/subs/{n}` | | the session video's n-th sidecar through `os.OpenRoot(folder)`, as UTF-8 (a file that is not valid UTF-8 is decoded as UTF-16 by its byte order mark, else Windows-1254); `.srt .ass .ssa` as `text/plain; charset=utf-8`, `.vtt` as `text/vtt; charset=utf-8` | 404 for an unknown, expired or revoked token, an `n` the scan did not record, or a file that is no longer the regular file scanned |
+| `GET\|HEAD /v1/s/{token}/speed?bytes=<n>` | | n random bytes, `application/octet-stream`, `1 <= n <= 10485760` (10 MiB), on every session | 400 `invalid_request` for a missing, non-canonical or out-of-range `n`; 404 unknown, expired or revoked token |
+| `GET\|HEAD /v1/s/{token}/master.m3u8` | | `application/vnd.apple.mpegurl`: one `#EXT-X-STREAM-INF` (`BANDWIDTH`, `RESOLUTION` when the size is known, `CODECS` when every stream has an RFC 6381 name, `VIDEO-RANGE`: the source's `PQ`/`HLG`/`SDR` for copied video and for an hevc encode of an HDR10 or HLG source (encoded Main10, BT.2020), else `SDR` for an encode, tagged BT.709) pointing at `v.m3u8` | 404 for a token without an HLS session |
+| `GET\|HEAD /v1/s/{token}/v.m3u8` | | VOD playlist computed at session open: an encode's 6 s segments; a remux's segments open on the source's keyframes (read with ffprobe at open), each source GOP run of at least 5.5 s one segment, `#EXT-X-TARGETDURATION` the longest rounded up. `seg/<n>.ts` (TS, version 3) or `seg/<n>.m4s` after `#EXT-X-MAP:URI="init.mp4"` (fMP4, version 6), the last one the remainder, `#EXT-X-ENDLIST` | as above |
+| `GET /v1/s/{token}/init.mp4` | | the fMP4 init segment, once the run's second segment exists | 404 for a TS session; 405 for HEAD |
+| `GET /v1/s/{token}/seg/<n>.<ts\|m4s>` | | segment n (`video/mp2t` or `video/mp4`), answered only once complete: segment n+1 exists or the ffmpeg run that wrote it exited cleanly. A request waits while the running encoder is writing n or at most 4 segments short of it; otherwise (nothing running, further ahead, or n missing from disk behind the encoder or after a run that ended) ffmpeg restarts at n | 404 for a name that is not a canonical integer with the session's extension, n past the last segment, or a run started for n that ended without it; 405 for HEAD, which would start ffmpeg; 502 `transcode_failed` when ffmpeg exited with an error; 503 `busy` when a restart finds no transcode slot |
+| `GET /v1/s/{token}/vtt/<i>.vtt` | | the i-th listed embedded text subtitle as `text/vtt; charset=utf-8`; the first request extracts every listed one in one ffmpeg run of the session | 404 for an unlisted `i`; 405 for HEAD; 502 `transcode_failed` |
+
+HLS sessions (worker side):
+
+- One ffmpeg per session, started at the first segment request, `-copyts`, reading the item as fd 3 (`/dev/fd/3`,
+  opened through `os.OpenRoot(folder)`, `-protocol_whitelist file,pipe`); on Windows, which has no fd passing, the
+  verified absolute path. An encode runs the HLS muxer (`-ss n*6`, `-start_number n`) with a keyframe forced every
+  6 s (`expr:gte(t,n_forced*6)`, also on VideoToolbox, QSV and NVENC with `-forced-idr 1`; v4l2m2m takes a fixed GOP).
+  A remux runs the segment muxer cut at the playlist's keyframe times (`-segment_times`, `-segment_start_number n`),
+  a restart seeking to its keyframe with `-copypriorss 0`. Each run is its own process group (a Job object on
+  Windows; `Pdeathsig` on Linux) and is killed with its children 60 s after the session's last request ends, on
+  revoke, on session expiry and when the worker stops. The subtitle extraction is a second, short run killed the
+  same way. A failed run's error keeps the last lines of ffmpeg's stderr, paths stripped.
+- A session is refused 409 `unknown_facts` for a duration over 48 h, and for a remux whose keyframes ffprobe cannot
+  read within 2 minutes.
+- Files live in `<cache>/hls/<internal id>/` (never the token): `<cache>` is the first `CACHE_DIRECTORY` entry
+  (systemd) else `<state dir>/cache`; `hls` is emptied when a pairing's server starts, after the previous server was
+  closed. Segments more than 2 minutes (20 segments) behind the playhead are deleted; a session's files are capped at
+  2 GiB, past which the run is stopped and restarted when the player reaches the end of what is on disk, and all
+  sessions together at 8 GiB, past which the largest sessions stop their runs and drop what is ahead of the
+  playhead. An idle session's directory is removed.
+- The encoder follows the backend's rule: of the passing encoders for the codec, only those that keep up
+  (`fps_1080p * min(4, (1080/height)^2) >= 1.5 * frame_rate`, 30 when unknown) and, without a known frame rate, none
+  of the fixed-GOP families (videotoolbox, qsv, nvenc, v4l2m2m); hardware first, then libx264.
+- Concurrent video transcodes (`play.video.codec` not `copy`): 3 with a passing hardware encoder, 1 with libx264 only,
+  none without an encoder. A remux or an audio-only conversion takes no slot. A transcode holds its slot from the session
+  answer until it idles; it takes one again on its next segment request.
+- A play that copies the video runs as a remux whatever its `mode` says; AAC with `channels` 0 keeps the source
+  stream's channel count (at most 8).
 
 The session token never appears in a log line. Before pairing, every route but `GET /` and `GET /v1/pairing`
 answers 503 `{error:"not_paired"}`. No route sends an `Access-Control-*` header.
@@ -162,5 +211,4 @@ while unpaired). The device code, worker token, tunnel token and worker id never
 Ids: worker, folder and command ids are UUID strings (the backend uses uuid keys); item ids are integers
 (stable bigint sequence); `jti` and `scan_id` are UUID strings. `container` is ffprobe's first `format_name`
 token (for example `matroska`, `mov`). `size` bytes; `mtime` unix seconds; `duration` seconds (number); `server_time` unix seconds; `last_seen_at`,
-`last_scan_at`, `expires_at` ISO 8601 UTC strings; `capability` an opaque JSON object or `null` (shape not
-defined in v1).
+`last_scan_at`, `expires_at` ISO 8601 UTC strings; `capability` the object described under `/poll`, or `null`.

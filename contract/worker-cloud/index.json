@@ -15,7 +15,36 @@
         "video_codec": "hevc",
         "audio_codecs": ["eac3", "aac"],
         "width": 1920,
-        "height": 800
+        "height": 800,
+        "bitrate": 6604800,
+        "video_profile": "Main 10",
+        "bit_depth": 10,
+        "video_range": "hdr10",
+        "frame_rate": 23.976,
+        "audio_streams": [
+          {
+            "index": 1,
+            "codec": "eac3",
+            "channels": 6,
+            "language": "eng",
+            "default": true
+          },
+          {
+            "index": 2,
+            "codec": "aac",
+            "channels": 2,
+            "default": false
+          }
+        ],
+        "subtitle_streams": [
+          {
+            "index": 3,
+            "codec": "hdmv_pgs_subtitle",
+            "language": "tur",
+            "forced": true,
+            "default": false
+          }
+        ]
       },
       {
         "path_hash": "415b44baf03a696b32fa7c9651039dc54098cd33bae779ea4a0ff647b03cb8d9",

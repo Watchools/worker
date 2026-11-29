@@ -3,10 +3,13 @@ package serve
 import (
 	"crypto/rand"
 	"encoding/base64"
+	"maps"
+	"slices"
 	"sync"
 	"time"
 
 	"github.com/watchools/worker/internal/scan"
+	"github.com/watchools/worker/internal/transcode"
 )
 
 const (
@@ -28,6 +31,10 @@ type session struct {
 	// subs/{n} serves subtitles[n], so a rescan that adds or drops a sidecar
 	// cannot make a listed position serve another file.
 	subtitles []scan.Sidecar
+	// hls is the HLS rendition of a remux or transcode stream grant, nil for
+	// a file grant and a direct one. Dropping the session closes it, which
+	// kills its ffmpeg.
+	hls *transcode.Session
 }
 
 // sessions is the in-memory session table, keyed by bearer token. A restart
@@ -39,6 +46,16 @@ type sessions struct {
 
 func newSessions() *sessions {
 	return &sessions{byToken: map[string]session{}}
+}
+
+// closeRenditions closes the HLS renditions of dropped sessions. It runs
+// after the table lock is released, since a close waits for ffmpeg to exit.
+func closeRenditions(dropped []session) {
+	for _, gone := range dropped {
+		if gone.hls != nil {
+			gone.hls.Close()
+		}
+	}
 }
 
 // sessionLifetime is one and a half times the running time, so a paused or
@@ -56,15 +73,20 @@ func (s *sessions) open(opened session, now time.Time) string {
 	token := randomToken()
 
 	s.mu.Lock()
-	defer s.mu.Unlock()
+
+	dropped := []session{}
 
 	for key, existing := range s.byToken {
 		if !now.Before(existing.expires) {
+			dropped = append(dropped, existing)
 			delete(s.byToken, key)
 		}
 	}
 
 	s.byToken[token] = opened
+	s.mu.Unlock()
+
+	closeRenditions(dropped)
 
 	return token
 }
@@ -72,38 +94,54 @@ func (s *sessions) open(opened session, now time.Time) string {
 // find returns the live session for token; an expired one is dropped.
 func (s *sessions) find(token string, now time.Time) (session, bool) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 
 	found, ok := s.byToken[token]
 	if !ok {
+		s.mu.Unlock()
+
 		return session{}, false
 	}
 
 	if !now.Before(found.expires) {
 		delete(s.byToken, token)
+		s.mu.Unlock()
+
+		closeRenditions([]session{
+			found,
+		})
 
 		return session{}, false
 	}
+
+	s.mu.Unlock()
 
 	return found, true
 }
 
 func (s *sessions) revokeAll() {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-
+	dropped := slices.Collect(maps.Values(s.byToken))
 	clear(s.byToken)
+	s.mu.Unlock()
+
+	closeRenditions(dropped)
 }
 
 func (s *sessions) revokeJTI(jti string) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
+
+	dropped := []session{}
 
 	for token, existing := range s.byToken {
 		if existing.jti == jti {
+			dropped = append(dropped, existing)
 			delete(s.byToken, token)
 		}
 	}
+
+	s.mu.Unlock()
+
+	closeRenditions(dropped)
 }
 
 // randomToken returns 32 bytes from crypto/rand in base64url. rand.Read

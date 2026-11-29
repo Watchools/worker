@@ -2,17 +2,23 @@
   "endpoint": "POST http://192.168.1.20:8737/v1/sessions",
   "auth": "grant in body",
   "request": {
-    "grant": "eyJ2IjoxLCJraWQiOiJlMWIxYTVmOWU4ZjllMTRmIiwid2lkIjoiOWQyZjZjMWUtNGI3YS00YzU1LTllMGQtMmE4YjNmNzFjNmQ0IiwiZm9sZGVyIjoiMGM3ZTNiNTItMWE5ZC00ZjYwLThiMmUtNWQ0YzlhMWY3ZTM4IiwiaXRlbSI6MTA0MiwicGF0aF9oYXNoIjoiNTUyNjA1NTExMzlmODM1MjA5NWFlMGQ1ZGU5MDZhZDAyNThmZjg1MjkwYTlhODdhOTNjMDRhNDZhZDM4NzNiZSIsInJldiI6MSwia2luZCI6ImZpbGUiLCJpYXQiOjE3OTU5MDAwMDAsImV4cCI6MTc5NTkwMDA2MCwianRpIjoiNmYxYzJmMGUtOGE1Mi00ZDNiLTlhNzctM2M1ZTFiMmQ0ZjEwIn0._XeEElivrCWPnjuBkpb-VwbdK8_WNEAqrrdHLho45e9FwNy7fh8QwlSpiHLXQDkM0N6Y6w9scFrMxeIUexZ2xg"
+    "grant": "eyJ2IjoxLCJraWQiOiIzNmVjZmMyMzI4NDE3MDQ2Iiwid2lkIjoiOWQyZjZjMWUtNGI3YS00YzU1LTllMGQtMmE4YjNmNzFjNmQ0IiwiZm9sZGVyIjoiMGM3ZTNiNTItMWE5ZC00ZjYwLThiMmUtNWQ0YzlhMWY3ZTM4IiwiaXRlbSI6MTA0MiwicGF0aF9oYXNoIjoiZGQwNzk2NTY2OTAyMGM1MGRkNTRhYzAxZmUwNWUzZWM3ZGI0MGIyZjUwNmVmYTY5YWM0NjAzOWNlZjcyYmI4NCIsInJldiI6MSwia2luZCI6InN0cmVhbSIsImlhdCI6MTc5NTkwMDAwMCwiZXhwIjoxNzk1OTAwMDYwLCJqdGkiOiI4ZTJkNGE2Yi0xYzNmLTRkNWUtOWE3Yi0yZjRjNmU4YTBiMWQiLCJwbGF5Ijp7Im1vZGUiOiJ0cmFuc2NvZGUiLCJzZWdtZW50IjoiZm1wNCIsInZpZGVvIjp7ImNvZGVjIjoiaGV2YyIsImhlaWdodCI6MTA4MCwia2JwcyI6OTAwMH0sImF1ZGlvIjp7ImluZGV4IjoxLCJjb2RlYyI6ImFhYyIsImNoYW5uZWxzIjoyLCJrYnBzIjoxOTJ9LCJzdWJzIjpbM119fQ.YfloAtN5I2itwNtaJeUFmipwSRr29BP11kBdXx7IJijz9jE-vZGdh4iT92q7jHgDIBCdZsKFlGHYUjLT6qSrDA"
   },
   "status": 201,
   "response": {
     "session_url": "http://192.168.1.20:8737/v1/s/Pzrx7Ou9FBCrQX7A0nu_y100Dhd64Vm1n8hibC39kXU/stream",
+    "hls_url": "http://192.168.1.20:8737/v1/s/Pzrx7Ou9FBCrQX7A0nu_y100Dhd64Vm1n8hibC39kXU/master.m3u8",
     "expires_at": "2026-11-28T12:27:40Z",
     "subtitles": [
       {
         "url": "http://192.168.1.20:8737/v1/s/Pzrx7Ou9FBCrQX7A0nu_y100Dhd64Vm1n8hibC39kXU/subs/0",
         "language": "tr",
         "title": "SRT"
+      },
+      {
+        "url": "http://192.168.1.20:8737/v1/s/Pzrx7Ou9FBCrQX7A0nu_y100Dhd64Vm1n8hibC39kXU/vtt/0.vtt",
+        "language": "eng",
+        "title": "VTT"
       }
     ]
   }

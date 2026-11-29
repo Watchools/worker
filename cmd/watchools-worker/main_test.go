@@ -21,8 +21,8 @@ func TestVersionPrintsProtocol(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("exit code = %d, want 0", code)
 	}
-	if !strings.Contains(stdout, "protocol 1") {
-		t.Fatalf("stdout = %q, want it to contain %q", stdout, "protocol 1")
+	if !strings.Contains(stdout, "protocol 2") {
+		t.Fatalf("stdout = %q, want it to contain %q", stdout, "protocol 2")
 	}
 }
 

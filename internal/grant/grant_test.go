@@ -54,7 +54,7 @@ func validClaims(k testKey) Claims {
 		Item:     1042,
 		PathHash: strings.Repeat("ab", 32),
 		Rev:      1,
-		Kind:     "file",
+		Kind:     KindFile,
 		IAT:      issuedAt.Unix(),
 		EXP:      issuedAt.Unix() + 60,
 		JTI:      "6f1c2f0e-8a52-4d3b-9a77-3c5e1b2d4f10",

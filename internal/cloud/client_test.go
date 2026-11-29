@@ -518,6 +518,19 @@ func TestUploadIndexMapsFactsToTheWireShape(t *testing.T) {
 				AudioCodecs: []string{"eac3", "aac"},
 				Width:       1920,
 				Height:      800,
+
+				Bitrate:      6604800,
+				VideoProfile: "Main 10",
+				BitDepth:     10,
+				VideoRange:   scan.RangeHDR10,
+				FrameRate:    23.976,
+				AudioStreams: []scan.AudioStream{
+					{Index: 1, Codec: "eac3", Channels: 6, Language: "eng", Default: true},
+					{Index: 2, Codec: "aac", Channels: 2},
+				},
+				SubtitleStreams: []scan.SubtitleStream{
+					{Index: 3, Codec: "hdmv_pgs_subtitle", Language: "tur", Forced: true},
+				},
 			},
 		},
 		{PathHash: "bb", RelPath: "Arrival.mp4", RawRel: "Arrival.mp4", Size: 3150000000, MTime: 1789000000},
@@ -538,7 +551,36 @@ func TestUploadIndexMapsFactsToTheWireShape(t *testing.T) {
 		t.Fatalf("item with facts = %v", full)
 	}
 
-	for _, key := range []string{"duration", "container", "video_codec", "audio_codecs", "width", "height"} {
+	if full["bitrate"] != float64(6604800) || full["video_profile"] != "Main 10" || full["bit_depth"] != float64(10) ||
+		full["video_range"] != "hdr10" || full["frame_rate"] != 23.976 {
+		t.Fatalf("extended video facts = %v", full)
+	}
+
+	audio, _ := full["audio_streams"].([]any)
+	first, _ := audio[0].(map[string]any)
+	second, _ := audio[1].(map[string]any)
+
+	if len(audio) != 2 || first["index"] != float64(1) || first["codec"] != "eac3" || first["channels"] != float64(6) ||
+		first["language"] != "eng" || first["default"] != true || second["default"] != false {
+		t.Fatalf("audio_streams = %v", full["audio_streams"])
+	}
+
+	if _, has := second["language"]; has {
+		t.Fatalf("an unknown language must be omitted: %v", second)
+	}
+
+	subtitles, _ := full["subtitle_streams"].([]any)
+	subtitle, _ := subtitles[0].(map[string]any)
+
+	if len(subtitles) != 1 || subtitle["index"] != float64(3) || subtitle["codec"] != "hdmv_pgs_subtitle" ||
+		subtitle["language"] != "tur" || subtitle["forced"] != true || subtitle["default"] != false {
+		t.Fatalf("subtitle_streams = %v", full["subtitle_streams"])
+	}
+
+	for _, key := range []string{
+		"duration", "container", "video_codec", "audio_codecs", "width", "height",
+		"bitrate", "video_profile", "bit_depth", "video_range", "frame_rate", "audio_streams", "subtitle_streams",
+	} {
 		if _, has := bare[key]; has {
 			t.Fatalf("item without facts carries %q: %v", key, bare)
 		}

@@ -4,11 +4,13 @@ package serve
 
 import (
 	"bytes"
+	cryptorand "crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
+	mathrand "math/rand/v2"
 	"net"
 	"net/http"
 	"os"
@@ -22,8 +24,10 @@ import (
 	"golang.org/x/text/encoding/unicode"
 	"golang.org/x/text/transform"
 
+	"github.com/watchools/worker/internal/capability"
 	"github.com/watchools/worker/internal/grant"
 	"github.com/watchools/worker/internal/scan"
+	"github.com/watchools/worker/internal/transcode"
 	"github.com/watchools/worker/internal/version"
 )
 
@@ -71,17 +75,34 @@ type Config struct {
 	// there is none. It is read per session request, so it must be safe for
 	// concurrent use. Nil means none.
 	RemoteHost func() string
+	// Capability is the machine's measured capability: its encoders decide
+	// which video transcodes a stream grant may run and how many at once.
+	Capability capability.Capability
+	// CacheRoot is the directory HLS segments are written below.
+	CacheRoot string
+	// Start runs ffmpeg for a stream session; nil runs the one on PATH.
+	Start transcode.Starter
+	// Keyframes reads a remuxed item's keyframes; nil runs the ffprobe on
+	// PATH.
+	Keyframes transcode.KeyframeReader
 }
 
 // Server is the LAN http.Handler:
 //
 //	GET  /v1/ping                -> 200 {worker_id, protocol, version}
-//	POST /v1/sessions {grant}    -> 201 {session_url, expires_at, subtitles}, https only through the
-//	                                remote host; 401 {error} for a grant
-//	                                that fails verification; 404 {error} for an unindexed folder and path_hash
+//	POST /v1/sessions {grant}    -> 201 {session_url, hls_url?, expires_at, subtitles}, https only
+//	                                through the remote host; 401 {error} for a grant
+//	                                that fails verification; 404 {error} for an unindexed folder and path_hash;
+//	                                409 {error} for a stream grant this item or machine cannot play;
+//	                                503 {error: busy} when every transcode slot is taken
 //	GET|HEAD /v1/s/{token}/stream -> the file through http.ServeContent; 404 {error} otherwise
 //	GET|HEAD /v1/s/{token}/subs/{n} -> the n-th sidecar of the session's video as UTF-8 text;
 //	                                404 {error} otherwise
+//	GET|HEAD /v1/s/{token}/speed?bytes=n -> n random bytes (1..10 MiB), any session
+//	GET|HEAD /v1/s/{token}/{master.m3u8,v.m3u8} -> the playlists of a remux or transcode session
+//	GET /v1/s/{token}/{init.mp4,seg/{n}.{ts|m4s},vtt/{i}.vtt}
+//	                             -> the files of that rendition; HEAD on them is 405, since
+//	                                answering it would start ffmpeg
 //
 // Every response, errors and 416 included, carries Cache-Control: no-store.
 // The server writes no log line, so neither a grant nor a token can leak
@@ -93,6 +114,7 @@ type Server struct {
 	now        func() time.Time
 	remoteHost func() string
 	sessions   *sessions
+	transcodes *transcode.Manager
 	mux        *http.ServeMux
 }
 
@@ -110,13 +132,36 @@ func New(config Config) *Server {
 		now:        now,
 		remoteHost: config.RemoteHost,
 		sessions:   newSessions(),
-		mux:        http.NewServeMux(),
+		transcodes: transcode.NewManager(transcode.Config{
+			Encoders:  config.Capability.Encoders,
+			CacheRoot: config.CacheRoot,
+			Start:     config.Start,
+			Keyframes: config.Keyframes,
+			Now:       now,
+		}),
+		mux: http.NewServeMux(),
 	}
 
 	s.mux.HandleFunc("GET /v1/ping", s.ping)
 	s.mux.HandleFunc("POST /v1/sessions", s.openSession)
 	s.mux.HandleFunc("GET /v1/s/{token}/stream", s.stream)
 	s.mux.HandleFunc("GET /v1/s/{token}/subs/{n}", s.subtitle)
+	s.mux.HandleFunc("GET /v1/s/{token}/speed", s.speed)
+	s.mux.HandleFunc("GET /v1/s/{token}/master.m3u8", s.masterPlaylist)
+	s.mux.HandleFunc("GET /v1/s/{token}/"+transcode.MediaName, s.mediaPlaylist)
+	s.mux.HandleFunc("GET /v1/s/{token}/"+transcode.InitName, s.initSegment)
+	s.mux.HandleFunc("GET /v1/s/{token}/seg/{name}", s.segment)
+	s.mux.HandleFunc("GET /v1/s/{token}/vtt/{name}", s.embeddedSubtitle)
+
+	// A GET route answers HEAD too, which here would start ffmpeg for a
+	// response without a body.
+	for _, path := range []string{
+		"/v1/s/{token}/" + transcode.InitName,
+		"/v1/s/{token}/seg/{name}",
+		"/v1/s/{token}/vtt/{name}",
+	} {
+		s.mux.HandleFunc("HEAD "+path, headNotAllowed)
+	}
 
 	return s
 }
@@ -127,8 +172,17 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.mux.ServeHTTP(&noStoreWriter{ResponseWriter: w}, r)
 }
 
-// RevokeAll ends every session (the cloud's revoke command without a jti).
+// RevokeAll ends every session (the cloud's revoke command without a jti),
+// killing the ffmpeg of each.
 func (s *Server) RevokeAll() {
+	s.sessions.revokeAll()
+}
+
+// Close ends every session and kills every ffmpeg, then refuses stream
+// sessions; the worker calls it on exit and when a pairing ends. A request
+// waiting for a segment answers at once.
+func (s *Server) Close() {
+	s.transcodes.Close()
 	s.sessions.revokeAll()
 }
 
@@ -170,31 +224,121 @@ func (s *Server) openSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 4. Open the session; the token is the only credential for the stream
-	// and its subtitles, which share the session URL's origin.
+	// 4. A remux or transcode stream grant gets its HLS rendition; a direct
+	// one is a file session.
 	now := s.now()
 	expires := now.Add(sessionLifetime(entry.Duration)).Truncate(time.Second)
+
+	var hls *transcode.Session
+
+	if claims.Kind == grant.KindStream && claims.Play.Mode != grant.ModeDirect {
+		hls, err = s.transcodes.Open(r.Context(), transcode.Params{
+			Play:    *claims.Play,
+			Facts:   entry.Facts,
+			Open:    s.itemOpener(claims.Folder, claims.PathHash),
+			Expires: expires,
+		})
+		if err != nil {
+			status, code := renditionError(err)
+			writeError(w, status, code)
+
+			return
+		}
+	}
+
+	// 5. Open the session; the token is the only credential for the stream,
+	// its rendition and its subtitles, which share the session URL's origin.
 	token := s.sessions.open(session{
 		folderID:  claims.Folder,
 		pathHash:  claims.PathHash,
 		jti:       claims.JTI,
 		expires:   expires,
 		subtitles: entry.Subtitles,
+		hls:       hls,
 	}, now)
 	base := s.sessionBase(r) + "/v1/s/" + token
-
-	writeJSON(w, http.StatusCreated, sessionAnswer{
+	answer := sessionAnswer{
 		SessionURL: base + "/stream",
 		ExpiresAt:  expires.UTC().Format(time.RFC3339),
 		Subtitles:  subtitleAnswers(base, entry.Subtitles),
-	})
+	}
+
+	if hls != nil {
+		answer.HLSURL = base + "/master.m3u8"
+		answer.Subtitles = append(answer.Subtitles, embeddedAnswers(base, hls.Subtitles())...)
+	}
+
+	writeJSON(w, http.StatusCreated, answer)
+}
+
+// renditionError maps a refused rendition to its answer: 503 busy when the
+// transcode slots are taken, 409 for a play this item or machine cannot
+// produce, 500 for a cache directory that cannot be used.
+func renditionError(err error) (int, string) {
+	switch {
+	case errors.Is(err, transcode.ErrBusy):
+		return http.StatusServiceUnavailable, "busy"
+	case errors.Is(err, transcode.ErrUnknownFacts):
+		return http.StatusConflict, "unknown_facts"
+	case errors.Is(err, transcode.ErrNoEncoder):
+		return http.StatusConflict, "no_encoder"
+	case errors.Is(err, transcode.ErrInvalidSpec):
+		return http.StatusConflict, "unplayable"
+	default:
+		return http.StatusInternalServerError, "cache_unavailable"
+	}
+}
+
+// itemOpener opens the session's item for one ffmpeg run, resolved through
+// the current index and confined to its folder root like a stream. The path
+// is what Windows hands ffmpeg, which has no fd passing there.
+func (s *Server) itemOpener(folderID, pathHash string) func() (*os.File, string, error) {
+	return func() (*os.File, string, error) {
+		entry, ok := s.index.Lookup(folderID, pathHash)
+		if !ok {
+			return nil, "", errNotServable
+		}
+
+		file, _, err := openEntry(entry)
+		if err != nil {
+			return nil, "", err
+		}
+
+		return file, filepath.Join(entry.Root, filepath.FromSlash(entry.RawRel)), nil
+	}
 }
 
 // sessionAnswer is the 201 body of POST /v1/sessions.
 type sessionAnswer struct {
-	SessionURL string           `json:"session_url"`
-	ExpiresAt  string           `json:"expires_at"`
-	Subtitles  []subtitleAnswer `json:"subtitles"`
+	SessionURL string `json:"session_url"`
+	// HLSURL is the master playlist of a remux or transcode session, absent
+	// otherwise.
+	HLSURL    string           `json:"hls_url,omitempty"`
+	ExpiresAt string           `json:"expires_at"`
+	Subtitles []subtitleAnswer `json:"subtitles"`
+}
+
+// embeddedAnswers lists the rendition's embedded text subtitles after the
+// sidecars as <base>/vtt/<i>.vtt, i being the position the vtt route
+// resolves; the title is the format served, as a sidecar's falls back to its
+// extension.
+func embeddedAnswers(base string, streams []scan.SubtitleStream) []subtitleAnswer {
+	answers := make([]subtitleAnswer, 0, len(streams))
+
+	for i, stream := range streams {
+		answer := subtitleAnswer{
+			URL:   base + "/vtt/" + strconv.Itoa(i) + ".vtt",
+			Title: "VTT",
+		}
+
+		if stream.Language != "" {
+			answer.Language = &stream.Language
+		}
+
+		answers = append(answers, answer)
+	}
+
+	return answers
 }
 
 // subtitleAnswer lists one sidecar by URL only: its file name never leaves
@@ -391,12 +535,172 @@ func (s *Server) subtitle(w http.ResponseWriter, r *http.Request) {
 // sidecarAt returns sidecars[n] for n in canonical decimal form only, so
 // "01" and "+1" are not other names for the same subtitle.
 func sidecarAt(sidecars []scan.Sidecar, raw string) (scan.Sidecar, bool) {
-	n, err := strconv.Atoi(raw)
-	if err != nil || n < 0 || n >= len(sidecars) || strconv.Itoa(n) != raw {
+	n, ok := transcode.ParseIndex(raw)
+	if !ok || n >= len(sidecars) {
 		return scan.Sidecar{}, false
 	}
 
 	return sidecars[n], true
+}
+
+// numberedName parses "<n><extension>" with n canonical.
+func numberedName(name, extension string) (int, bool) {
+	raw, ok := strings.CutSuffix(name, extension)
+	if !ok {
+		return 0, false
+	}
+
+	return transcode.ParseIndex(raw)
+}
+
+// headNotAllowed answers HEAD on a rendition file, which only a GET serves.
+func headNotAllowed(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Allow", http.MethodGet)
+	writeError(w, http.StatusMethodNotAllowed, "method_not_allowed")
+}
+
+// maxSpeedBytes bounds a speed probe: 10 MiB.
+const maxSpeedBytes = 10 << 20
+
+// speed answers n random bytes for the app to time the link; random so no
+// compression on the way shortens it. Any live session may ask.
+func (s *Server) speed(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.sessions.find(r.PathValue("token"), s.now()); !ok {
+		writeError(w, http.StatusNotFound, "not_found")
+
+		return
+	}
+
+	n, ok := transcode.ParseIndex(r.URL.Query().Get("bytes"))
+	if !ok || n < 1 || n > maxSpeedBytes {
+		writeError(w, http.StatusBadRequest, "invalid_request")
+
+		return
+	}
+
+	var seed [32]byte
+	_, _ = cryptorand.Read(seed[:])
+
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Content-Length", strconv.Itoa(n))
+	w.WriteHeader(http.StatusOK)
+
+	if r.Method == http.MethodHead {
+		return
+	}
+
+	// A client that hangs up ends the copy; there is nothing left to answer.
+	_, _ = io.CopyN(w, mathrand.NewChaCha8(seed), int64(n))
+}
+
+// rendition returns the live session's HLS rendition, answering 404 itself
+// for an unknown, expired or revoked token, a file session, or an item the
+// index dropped.
+func (s *Server) rendition(w http.ResponseWriter, r *http.Request) (*transcode.Session, bool) {
+	found, ok := s.sessions.find(r.PathValue("token"), s.now())
+	if !ok || found.hls == nil {
+		writeError(w, http.StatusNotFound, "not_found")
+
+		return nil, false
+	}
+
+	if _, ok := s.index.Lookup(found.folderID, found.pathHash); !ok {
+		writeError(w, http.StatusNotFound, "not_found")
+
+		return nil, false
+	}
+
+	return found.hls, true
+}
+
+func (s *Server) masterPlaylist(w http.ResponseWriter, r *http.Request) {
+	if hls, ok := s.rendition(w, r); ok {
+		servePlaylist(w, r, hls.Master())
+	}
+}
+
+func (s *Server) mediaPlaylist(w http.ResponseWriter, r *http.Request) {
+	if hls, ok := s.rendition(w, r); ok {
+		servePlaylist(w, r, hls.Media())
+	}
+}
+
+func servePlaylist(w http.ResponseWriter, r *http.Request, playlist string) {
+	w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+	http.ServeContent(w, r, "", time.Time{}, strings.NewReader(playlist))
+}
+
+func (s *Server) initSegment(w http.ResponseWriter, r *http.Request) {
+	hls, ok := s.rendition(w, r)
+	if !ok {
+		return
+	}
+
+	file, err := hls.Init(r.Context())
+	serveRenditionFile(w, r, file, err, "video/mp4")
+}
+
+// segment serves seg/<n><extension>, the extension being the session's own;
+// the name is parsed to an integer and never used as a path.
+func (s *Server) segment(w http.ResponseWriter, r *http.Request) {
+	hls, ok := s.rendition(w, r)
+	if !ok {
+		return
+	}
+
+	n, ok := numberedName(r.PathValue("name"), hls.Extension())
+	if !ok {
+		writeError(w, http.StatusNotFound, "not_found")
+
+		return
+	}
+
+	contentType := "video/mp2t"
+	if hls.Extension() != ".ts" {
+		contentType = "video/mp4"
+	}
+
+	file, err := hls.Segment(r.Context(), n)
+	serveRenditionFile(w, r, file, err, contentType)
+}
+
+// embeddedSubtitle serves vtt/<i>.vtt, the i-th embedded text subtitle the
+// session answer listed.
+func (s *Server) embeddedSubtitle(w http.ResponseWriter, r *http.Request) {
+	hls, ok := s.rendition(w, r)
+	if !ok {
+		return
+	}
+
+	i, ok := numberedName(r.PathValue("name"), ".vtt")
+	if !ok {
+		writeError(w, http.StatusNotFound, "not_found")
+
+		return
+	}
+
+	file, err := hls.Subtitle(r.Context(), i)
+	serveRenditionFile(w, r, file, err, "text/vtt; charset=utf-8")
+}
+
+// serveRenditionFile serves a rendition file, or the answer for why there is
+// none.
+func serveRenditionFile(w http.ResponseWriter, r *http.Request, file *os.File, err error, contentType string) {
+	switch {
+	case err == nil:
+		defer file.Close()
+
+		w.Header().Set("Content-Type", contentType)
+		http.ServeContent(w, r, "", time.Time{}, file)
+	case errors.Is(err, transcode.ErrBusy):
+		writeError(w, http.StatusServiceUnavailable, "busy")
+	case errors.Is(err, transcode.ErrFailed):
+		writeError(w, http.StatusBadGateway, "transcode_failed")
+	case r.Context().Err() != nil:
+		// The client is gone; nothing reads the answer.
+	default:
+		writeError(w, http.StatusNotFound, "not_found")
+	}
 }
 
 // readSidecar reads a sidecar below the entry's root as UTF-8. A file that

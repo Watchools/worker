@@ -24,13 +24,28 @@ RUN if [ "${TARGETARCH}" = "arm" ]; then export GOARM="${TARGETVARIANT#v}"; fi \
     -o /out/watchools-worker ./cmd/watchools-worker
 
 # cloudflared runs the worker's tunnel. The image's binary is a static
-# CGO_ENABLED=0 build, so it runs on alpine. Bump the tag deliberately.
+# CGO_ENABLED=0 build, so it runs on debian. Bump the tag deliberately.
 FROM cloudflare/cloudflared:2026.11.2 AS cloudflared
 
-FROM alpine:3
+# Debian, not alpine: its ffmpeg is built against libva and the VA-API drivers
+# below are glibc only, which is what makes h264_vaapi and h264_qsv usable.
+FROM debian:trixie-slim
 
-RUN apk add --no-cache ffmpeg ca-certificates tzdata \
-    && adduser -D -u 10001 watchools \
+ARG TARGETARCH
+
+# mesa-va-drivers covers AMD and older Intel GPUs. The iHD QuickSync driver is
+# x86 only, so the arm64 image leaves it out; on amd64 it is the non-free
+# build, since the free one lacks the encoders QSV and full VA-API encodes
+# need, so the amd64 image enables Debian's non-free component.
+RUN packages="ffmpeg mesa-va-drivers ca-certificates tzdata" \
+    && if [ "${TARGETARCH}" = "amd64" ]; then \
+        sed -i 's/^Components: main$/Components: main non-free/' /etc/apt/sources.list.d/debian.sources \
+        && packages="${packages} intel-media-va-driver-non-free"; \
+    fi \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends ${packages} \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --uid 10001 --create-home watchools \
     && mkdir -p /var/lib/watchools-worker \
     && chown watchools:watchools /var/lib/watchools-worker
 

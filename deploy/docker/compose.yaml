@@ -22,9 +22,12 @@ services:
     volumes:
       - state:/var/lib/watchools-worker
       - ${MEDIA_DIR:-./media}:/media:ro
-    # QuickSync for a later transcode step:
+    # Hardware transcoding (Intel QuickSync, VAAPI): hand the GPU to the container and
+    # join the host's render group (`getent group render | cut -d: -f3`).
     # devices:
     #   - /dev/dri:/dev/dri
+    # group_add:
+    #   - "<render gid>"
 
 volumes:
   state:

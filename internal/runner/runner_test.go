@@ -3,6 +3,11 @@ package runner
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -24,8 +29,10 @@ import (
 	"github.com/watchools/worker/internal/admin"
 	"github.com/watchools/worker/internal/capability"
 	"github.com/watchools/worker/internal/cloud"
+	"github.com/watchools/worker/internal/grant"
 	"github.com/watchools/worker/internal/scan"
 	"github.com/watchools/worker/internal/state"
+	"github.com/watchools/worker/internal/version"
 )
 
 var uuidPattern = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
@@ -948,7 +955,7 @@ func TestUnpairOverTheAdminSocketLeavesTheWorkerDormantUntilPair(t *testing.T) {
 	client := h.adminClient()
 
 	status, err := client.Status(ctx)
-	if err != nil || status.Phase != "paired" || status.Name != "Test Mac" || status.Protocol != 1 ||
+	if err != nil || status.Phase != "paired" || status.Name != "Test Mac" || status.Protocol != version.Protocol ||
 		fmt.Sprint(status.Roots) != fmt.Sprint([]string{root}) || status.Remote.State != admin.RemoteOff ||
 		fmt.Sprint(status.LAN) != fmt.Sprintf("[http://127.0.0.1:%d]", h.port) {
 		t.Fatalf("status = %+v, %v", status, err)
@@ -1332,6 +1339,94 @@ func (h *harness) directRunner(folders ...state.Folder) *Runner {
 	r.activate()
 
 	return r
+}
+
+func TestAnotherPairingClosesTheServerItReplaces(t *testing.T) {
+	const (
+		folderID = "3c0d2b7e-5f6a-4e1d-8c9b-0a1b2c3d4e5f"
+		workerID = "9d2f6c1e-4b7a-4c55-9e0d-2a8b3f71c6d4"
+		kid      = "k-test"
+	)
+
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "Heat.mkv"), []byte("film"), 0o644); err != nil {
+		t.Fatalf("write film: %v", err)
+	}
+
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+
+	// 1. A paired server with the film indexed.
+	h := newHarness(t, root)
+	h.config.Prober = &countingProber{}
+	r := h.directRunner(state.Folder{ID: folderID, Path: root})
+	r.state.WorkerID = workerID
+	r.state.CloudKeys = []state.CloudKey{
+		{Kid: kid, Pub: base64.RawURLEncoding.EncodeToString(pub)},
+	}
+	r.activate()
+	t.Cleanup(r.closeServer)
+
+	if err := r.scanFolders(t.Context(), r.state.Folders, scanCommanded); err != nil {
+		t.Fatalf("scanFolders: %v", err)
+	}
+
+	// 2. A session on it.
+	now := r.trust.now()
+	sum := sha256.Sum256([]byte("Heat.mkv"))
+	payload, err := json.Marshal(grant.Claims{
+		V:        1,
+		Kid:      kid,
+		Wid:      workerID,
+		Folder:   folderID,
+		Item:     1,
+		PathHash: hex.EncodeToString(sum[:]),
+		Rev:      1,
+		Kind:     grant.KindFile,
+		IAT:      now.Unix(),
+		EXP:      now.Unix() + 60,
+		JTI:      "6f1c2f0e-8a52-4d3b-9a77-000000000001",
+	})
+	if err != nil {
+		t.Fatalf("Marshal: %v", err)
+	}
+
+	segment := base64.RawURLEncoding.EncodeToString(payload)
+	raw := segment + "." + base64.RawURLEncoding.EncodeToString(ed25519.Sign(priv, []byte(segment)))
+	body, _ := json.Marshal(map[string]string{"grant": raw})
+
+	old := r.server
+	opened := httptest.NewRecorder()
+	old.ServeHTTP(opened, httptest.NewRequest(http.MethodPost, "/v1/sessions", bytes.NewReader(body)))
+
+	var answer struct {
+		SessionURL string `json:"session_url"`
+	}
+
+	if err := json.NewDecoder(opened.Body).Decode(&answer); err != nil || opened.Code != http.StatusCreated {
+		t.Fatalf("POST /v1/sessions = %d (%v)", opened.Code, err)
+	}
+
+	streamPath := answer.SessionURL[strings.Index(answer.SessionURL, "/v1/"):]
+	stream := func() int {
+		recorder := httptest.NewRecorder()
+		old.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, streamPath, nil))
+
+		return recorder.Code
+	}
+
+	if code := stream(); code != http.StatusOK {
+		t.Fatalf("stream before = %d, want 200", code)
+	}
+
+	// 3. A new pairing's server ends the old one's sessions (and ffmpeg).
+	r.activate()
+
+	if code := stream(); code != http.StatusNotFound {
+		t.Fatalf("stream on the replaced server = %d, want 404", code)
+	}
 }
 
 // countingProber counts Probe calls and reports no facts.

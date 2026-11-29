@@ -22,9 +22,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/watchools/worker/internal/capability"
 	"github.com/watchools/worker/internal/grant"
 	"github.com/watchools/worker/internal/scan"
 	"github.com/watchools/worker/internal/state"
+	"github.com/watchools/worker/internal/transcode"
 	"github.com/watchools/worker/internal/version"
 )
 
@@ -45,13 +47,26 @@ type harness struct {
 	priv   ed25519.PrivateKey
 	kid    string
 
+	encoders []capability.Encoder
+	ffmpeg   *fakeFFmpeg
+
 	mu     sync.Mutex
 	now    time.Time
 	jti    int
 	remote string
 }
 
+// hardwareH264 is an encoder that passed its test encode.
+var hardwareH264 = capability.Encoder{Name: "h264_videotoolbox", Codec: "h264", HW: true, FPS1080p: 300}
+
+// newHarness serves on a machine with a hardware h264 encoder.
 func newHarness(t *testing.T) *harness {
+	t.Helper()
+
+	return newHarnessWith(t, hardwareH264)
+}
+
+func newHarnessWith(t *testing.T, encoders ...capability.Encoder) *harness {
 	t.Helper()
 
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
@@ -61,14 +76,16 @@ func newHarness(t *testing.T) *harness {
 
 	sum := sha256.Sum256(pub)
 	h := &harness{
-		t:     t,
-		root:  t.TempDir(),
-		movie: bytes.Repeat([]byte("0123456789"), 100),
-		index: scan.NewIndex(),
-		pub:   pub,
-		priv:  priv,
-		kid:   hex.EncodeToString(sum[:])[:16],
-		now:   time.Unix(1795900000, 0),
+		t:        t,
+		root:     t.TempDir(),
+		movie:    bytes.Repeat([]byte("0123456789"), 100),
+		index:    scan.NewIndex(),
+		pub:      pub,
+		priv:     priv,
+		kid:      hex.EncodeToString(sum[:])[:16],
+		now:      time.Unix(1795900000, 0),
+		encoders: encoders,
+		ffmpeg:   newFakeFFmpeg(),
 	}
 
 	h.writeFile(movieRel, h.movie)
@@ -84,9 +101,16 @@ func newHarness(t *testing.T) *harness {
 		Verifier:   grant.NewVerifier(workerID, func() []state.CloudKey { return keys }, h.clock),
 		Now:        h.clock,
 		RemoteHost: h.remoteHost,
+		Capability: capability.Capability{
+			Encoders: h.encoders,
+		},
+		CacheRoot: t.TempDir(),
+		Start:     h.ffmpeg.start,
+		Keyframes: everySixSeconds,
 	})
 	h.http = httptest.NewServer(h.server)
 	t.Cleanup(h.http.Close)
+	t.Cleanup(h.server.Close)
 
 	return h
 }
@@ -216,6 +240,7 @@ func (h *harness) postSession(raw string) *http.Response {
 
 type sessionResponse struct {
 	SessionURL string             `json:"session_url"`
+	HLSURL     string             `json:"hls_url"`
 	ExpiresAt  string             `json:"expires_at"`
 	Subtitles  []subtitleResponse `json:"subtitles"`
 }
@@ -1082,4 +1107,594 @@ func TestASidecarPathLeavingTheRootOrNotASubtitleIsRefused(t *testing.T) {
 			t.Fatalf("subs/%s served a file that is not an indexed subtitle", n)
 		}
 	}
+}
+
+// fakeRun is one process the fake ffmpeg started; the test writes its files.
+type fakeRun struct {
+	args  []string
+	input *os.File
+	start int
+	dir   string
+	// out is an extraction's output file, empty for an HLS run.
+	out string
+
+	once   sync.Once
+	done   chan struct{}
+	err    error
+	mu     sync.Mutex
+	killed bool
+}
+
+func (r *fakeRun) Done() <-chan struct{} {
+	return r.done
+}
+
+func (r *fakeRun) Err() error {
+	return r.err
+}
+
+func (r *fakeRun) Kill() {
+	r.mu.Lock()
+	r.killed = true
+	r.mu.Unlock()
+
+	r.exit(fmt.Errorf("signal: killed"))
+}
+
+func (r *fakeRun) exit(err error) {
+	r.once.Do(func() {
+		r.err = err
+		close(r.done)
+	})
+}
+
+func (r *fakeRun) wasKilled() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	return r.killed
+}
+
+func (r *fakeRun) write(t *testing.T, name, body string) {
+	t.Helper()
+
+	if err := os.WriteFile(filepath.Join(r.dir, name), []byte(body), 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+}
+
+// fakeFFmpeg is the injected transcode.Starter.
+type fakeFFmpeg struct {
+	mu      sync.Mutex
+	runs    int
+	started chan *fakeRun
+}
+
+func newFakeFFmpeg() *fakeFFmpeg {
+	return &fakeFFmpeg{started: make(chan *fakeRun, 64)}
+}
+
+func (f *fakeFFmpeg) start(args []string, input *os.File) (transcode.Process, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	run := &fakeRun{
+		args:  args,
+		input: input,
+		done:  make(chan struct{}),
+	}
+
+	// An extraction's first output follows -f webvtt; an encode or a remux
+	// writes beside its last argument.
+	for at, arg := range args {
+		switch arg {
+		case "-start_number", "-segment_start_number":
+			run.start, _ = strconv.Atoi(args[at+1])
+		case "webvtt":
+			if run.out == "" && args[at-1] == "-f" {
+				run.out = args[at+1]
+			}
+		}
+	}
+
+	run.dir = filepath.Dir(args[len(args)-1])
+
+	f.runs++
+	f.started <- run
+
+	return run, nil
+}
+
+func (f *fakeFFmpeg) count() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	return f.runs
+}
+
+func (f *fakeFFmpeg) next(t *testing.T) *fakeRun {
+	t.Helper()
+
+	select {
+	case run := <-f.started:
+		return run
+	case <-time.After(5 * time.Second):
+		t.Fatal("ffmpeg was never started")
+
+		return nil
+	}
+}
+
+// everySixSeconds is the keyframe reader of a movie keyed every 6 s.
+func everySixSeconds(context.Context, *os.File, string) ([]float64, error) {
+	keyframes := []float64{}
+
+	for at := 0; at < 7200; at += transcode.SegmentSeconds {
+		keyframes = append(keyframes, float64(at))
+	}
+
+	return keyframes, nil
+}
+
+// movieFacts is a 2 hour 4K HEVC file with an AAC track, a text and an image
+// subtitle.
+func movieFacts() *scan.Facts {
+	return &scan.Facts{
+		Duration:     7200,
+		Container:    "matroska,webm",
+		VideoCodec:   "hevc",
+		Width:        3840,
+		Height:       2160,
+		Bitrate:      40_000_000,
+		VideoProfile: "Main 10",
+		BitDepth:     10,
+		VideoRange:   scan.RangeHDR10,
+		FrameRate:    23.976,
+		AudioStreams: []scan.AudioStream{
+			{Index: 1, Codec: "aac", Channels: 6, Language: "eng", Default: true},
+		},
+		SubtitleStreams: []scan.SubtitleStream{
+			{Index: 2, Codec: "subrip", Language: "tur"},
+			{Index: 3, Codec: "hdmv_pgs_subtitle", Language: "eng"},
+		},
+	}
+}
+
+func transcodePlay() *grant.Play {
+	return &grant.Play{
+		Mode:    grant.ModeTranscode,
+		Segment: grant.SegmentTS,
+		Video: grant.PlayVideo{
+			Codec:  grant.VideoH264,
+			Height: 720,
+			Kbps:   3600,
+		},
+		Audio: grant.PlayAudio{
+			Index:    1,
+			Codec:    grant.AudioAAC,
+			Channels: 2,
+			Kbps:     192,
+		},
+		Subs: []int{2, 3},
+	}
+}
+
+func remuxPlay() *grant.Play {
+	play := transcodePlay()
+	play.Mode = grant.ModeRemux
+	play.Video = grant.PlayVideo{Codec: grant.VideoCopy}
+
+	return play
+}
+
+// postStream posts a fresh stream grant for the movie with play.
+func (h *harness) postStream(play *grant.Play) *http.Response {
+	h.t.Helper()
+
+	claims := h.claims(movieRel)
+	claims.Kind = grant.KindStream
+	claims.Play = play
+
+	return h.postSession(h.sign(claims))
+}
+
+func (h *harness) openStream(play *grant.Play) sessionResponse {
+	h.t.Helper()
+
+	resp := h.postStream(play)
+	assertStatus(h.t, resp, http.StatusCreated)
+
+	var session sessionResponse
+	if err := json.NewDecoder(resp.Body).Decode(&session); err != nil {
+		h.t.Fatalf("decode session: %v", err)
+	}
+
+	return session
+}
+
+// getAsync GETs url on its own goroutine.
+func (h *harness) getAsync(url string) <-chan *http.Response {
+	answers := make(chan *http.Response, 1)
+
+	go func() {
+		req, err := http.NewRequestWithContext(h.t.Context(), http.MethodGet, url, nil)
+		if err != nil {
+			answers <- nil
+
+			return
+		}
+
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			answers <- nil
+
+			return
+		}
+
+		answers <- resp
+	}()
+
+	return answers
+}
+
+func awaitResponse(t *testing.T, answers <-chan *http.Response) *http.Response {
+	t.Helper()
+
+	select {
+	case resp := <-answers:
+		if resp == nil {
+			t.Fatal("the request failed")
+		}
+
+		t.Cleanup(func() { _ = resp.Body.Close() })
+
+		return resp
+	case <-time.After(5 * time.Second):
+		t.Fatal("the request never answered")
+
+		return nil
+	}
+}
+
+func readBody(t *testing.T, resp *http.Response) string {
+	t.Helper()
+
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read body: %v", err)
+	}
+
+	return string(body)
+}
+
+func TestAStreamGrantOpensAnHLSSession(t *testing.T) {
+	h := newHarness(t)
+	h.rescan(movieFacts())
+
+	// 1. The answer adds the master playlist and the embedded text subtitle.
+	session := h.openStream(transcodePlay())
+	base := strings.TrimSuffix(session.SessionURL, "/stream")
+
+	if session.HLSURL != base+"/master.m3u8" {
+		t.Fatalf("hls_url = %q, want %s/master.m3u8", session.HLSURL, base)
+	}
+
+	if len(session.Subtitles) != 1 {
+		t.Fatalf("subtitles = %+v, want the text stream only", session.Subtitles)
+	}
+
+	embedded := session.Subtitles[0]
+	if embedded.URL != base+"/vtt/0.vtt" || embedded.Language == nil || *embedded.Language != "tur" ||
+		embedded.Title != "VTT" {
+		t.Fatalf("subtitles[0] = %+v, want %s/vtt/0.vtt, tur, VTT", embedded, base)
+	}
+
+	// 2. One variant, with its codecs.
+	master := h.do(http.MethodGet, session.HLSURL, nil)
+	assertStatus(t, master, http.StatusOK)
+
+	if got := master.Header.Get("Content-Type"); got != "application/vnd.apple.mpegurl" {
+		t.Fatalf("master Content-Type = %q", got)
+	}
+
+	body := readBody(t, master)
+	if strings.Count(body, "#EXT-X-STREAM-INF:") != 1 || !strings.Contains(body, `CODECS="avc1.640028,mp4a.40.2"`) {
+		t.Fatalf("master =\n%s\nwant one variant with CODECS", body)
+	}
+
+	// 3. The variant lists 1200 segments of the two hours.
+	variant := readBody(t, h.do(http.MethodGet, base+"/v.m3u8", nil))
+	if strings.Count(variant, "#EXTINF:") != 1200 || !strings.Contains(variant, "seg/1199.ts\n#EXT-X-ENDLIST") {
+		t.Fatalf("variant has %d segments, want 1200", strings.Count(variant, "#EXTINF:"))
+	}
+
+	if h.ffmpeg.count() != 0 {
+		t.Fatalf("playlists started %d runs, want none", h.ffmpeg.count())
+	}
+}
+
+func TestASegmentIsServedOnceTheNextOneExists(t *testing.T) {
+	h := newHarness(t)
+	h.rescan(movieFacts())
+	base := strings.TrimSuffix(h.openStream(transcodePlay()).SessionURL, "/stream")
+
+	answers := h.getAsync(base + "/seg/0.ts")
+	run := h.ffmpeg.next(t)
+
+	if run.start != 0 || run.input == nil {
+		t.Fatalf("run start %d, input %v; want 0 and the item file", run.start, run.input)
+	}
+
+	run.write(t, "0.ts", "segment zero")
+
+	select {
+	case <-answers:
+		t.Fatal("seg/0.ts answered before 1.ts existed")
+	case <-time.After(300 * time.Millisecond):
+	}
+
+	run.write(t, "1.ts", "partial")
+
+	resp := awaitResponse(t, answers)
+	assertStatus(t, resp, http.StatusOK)
+
+	if got := resp.Header.Get("Content-Type"); got != "video/mp2t" {
+		t.Fatalf("segment Content-Type = %q", got)
+	}
+
+	if body := readBody(t, resp); body != "segment zero" {
+		t.Fatalf("seg/0.ts = %q", body)
+	}
+}
+
+func TestASegmentFarAheadRestartsTheEncoder(t *testing.T) {
+	h := newHarness(t)
+	h.rescan(movieFacts())
+	base := strings.TrimSuffix(h.openStream(remuxPlay()).SessionURL, "/stream")
+
+	first := h.getAsync(base + "/seg/0.ts")
+	run := h.ffmpeg.next(t)
+	run.write(t, "0.ts", "0")
+	run.write(t, "1.ts", "1")
+	assertStatus(t, awaitResponse(t, first), http.StatusOK)
+
+	_ = h.getAsync(base + "/seg/40.ts")
+	restarted := h.ffmpeg.next(t)
+
+	if restarted.start != 40 || !run.wasKilled() {
+		t.Fatalf("restart at %d, first killed %v; want 40 and a kill", restarted.start, run.wasKilled())
+	}
+}
+
+func TestSegmentNamesAreCanonicalIntegers(t *testing.T) {
+	h := newHarness(t)
+	h.rescan(movieFacts())
+	base := strings.TrimSuffix(h.openStream(transcodePlay()).SessionURL, "/stream")
+
+	for _, name := range []string{
+		"..%2Fstate.json",
+		"..%2F..%2Fstate.json",
+		"01.ts",
+		"+1.ts",
+		"-1.ts",
+		"1",
+		"1.m4s",
+		"abc.ts",
+		"1200.ts",
+	} {
+		resp := h.do(http.MethodGet, base+"/seg/"+name, nil)
+		assertStatus(t, resp, http.StatusNotFound)
+		errorCode(t, resp)
+	}
+
+	for _, path := range []string{"/init.mp4", "/vtt/1.vtt", "/vtt/00.vtt", "/vtt/0.srt"} {
+		assertStatus(t, h.do(http.MethodGet, base+path, nil), http.StatusNotFound)
+	}
+
+	if h.ffmpeg.count() != 0 {
+		t.Fatalf("refused names started %d runs", h.ffmpeg.count())
+	}
+}
+
+func TestHeadOnARenditionFileStartsNoFFmpeg(t *testing.T) {
+	h := newHarness(t)
+	h.rescan(movieFacts())
+
+	play := remuxPlay()
+	play.Segment = grant.SegmentFMP4
+	base := strings.TrimSuffix(h.openStream(play).SessionURL, "/stream")
+
+	for _, path := range []string{"/seg/0.m4s", "/init.mp4", "/vtt/0.vtt"} {
+		resp := h.do(http.MethodHead, base+path, nil)
+		assertStatus(t, resp, http.StatusMethodNotAllowed)
+
+		if got := resp.Header.Get("Allow"); got != http.MethodGet {
+			t.Fatalf("HEAD %s Allow = %q, want GET", path, got)
+		}
+	}
+
+	// The playlists are text the session already holds: HEAD stays cheap.
+	assertStatus(t, h.do(http.MethodHead, base+"/master.m3u8", nil), http.StatusOK)
+
+	if h.ffmpeg.count() != 0 {
+		t.Fatalf("HEAD started %d runs, want none", h.ffmpeg.count())
+	}
+}
+
+func TestAnEmbeddedSubtitleIsServedAsWebVTT(t *testing.T) {
+	h := newHarness(t)
+	h.rescan(movieFacts())
+	base := strings.TrimSuffix(h.openStream(remuxPlay()).SessionURL, "/stream")
+
+	answers := h.getAsync(base + "/vtt/0.vtt")
+	run := h.ffmpeg.next(t)
+
+	if err := os.WriteFile(run.out, []byte("WEBVTT\n"), 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	run.exit(nil)
+
+	assertTextBody(t, awaitResponse(t, answers), "text/vtt", "WEBVTT\n")
+}
+
+func TestRevokeKillsTheEncoder(t *testing.T) {
+	h := newHarness(t)
+	h.rescan(movieFacts())
+
+	open := func() (string, *fakeRun) {
+		base := strings.TrimSuffix(h.openStream(remuxPlay()).SessionURL, "/stream")
+		_ = h.getAsync(base + "/seg/0.ts")
+
+		return base, h.ffmpeg.next(t)
+	}
+
+	// 1. One jti.
+	base, run := open()
+	sessions := h.server.sessions
+	sessions.mu.Lock()
+
+	var jti string
+	for _, found := range sessions.byToken {
+		jti = found.jti
+	}
+
+	sessions.mu.Unlock()
+	h.server.RevokeJTI(jti)
+
+	if !run.wasKilled() {
+		t.Fatal("RevokeJTI left ffmpeg running")
+	}
+
+	assertStatus(t, h.do(http.MethodGet, base+"/master.m3u8", nil), http.StatusNotFound)
+
+	// 2. Every session.
+	_, run = open()
+	h.server.RevokeAll()
+
+	if !run.wasKilled() {
+		t.Fatal("RevokeAll left ffmpeg running")
+	}
+
+	// 3. The worker stopping.
+	_, run = open()
+	h.server.Close()
+
+	if !run.wasKilled() {
+		t.Fatal("Close left ffmpeg running")
+	}
+}
+
+func TestATranscodeOverTheCapIsBusy(t *testing.T) {
+	h := newHarnessWith(t, capability.Encoder{Name: "libx264", Codec: "h264", FPS1080p: 120})
+	h.rescan(movieFacts())
+
+	h.openStream(transcodePlay())
+
+	resp := h.postStream(transcodePlay())
+	assertStatus(t, resp, http.StatusServiceUnavailable)
+
+	if code := errorCode(t, resp); code != "busy" {
+		t.Fatalf("error = %q, want busy", code)
+	}
+
+	// A remux takes no transcode slot.
+	h.openStream(remuxPlay())
+}
+
+func TestAStreamGrantThatCannotPlayIs409(t *testing.T) {
+	h := newHarnessWith(t)
+
+	cases := []struct {
+		name  string
+		facts *scan.Facts
+		play  *grant.Play
+		code  string
+	}{
+		{"unknown facts", nil, remuxPlay(), "unknown_facts"},
+		{"no encoder", movieFacts(), transcodePlay(), "no_encoder"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h.rescan(tc.facts)
+
+			resp := h.postStream(tc.play)
+			assertStatus(t, resp, http.StatusConflict)
+
+			if code := errorCode(t, resp); code != tc.code {
+				t.Fatalf("error = %q, want %s", code, tc.code)
+			}
+		})
+	}
+}
+
+func TestAFileSessionStreamsTheOriginalAndMeasuresSpeed(t *testing.T) {
+	h := newHarness(t)
+	h.rescan(movieFacts())
+
+	direct := grant.Play{
+		Mode:    grant.ModeDirect,
+		Segment: grant.SegmentTS,
+		Video:   grant.PlayVideo{Codec: grant.VideoCopy},
+		Audio:   grant.PlayAudio{Index: 1, Codec: grant.AudioCopy},
+	}
+
+	sessions := map[string]sessionResponse{
+		"file grant":          h.openSession(movieRel),
+		"direct stream grant": h.openStream(&direct),
+	}
+
+	for name, session := range sessions {
+		t.Run(name, func(t *testing.T) {
+			base := strings.TrimSuffix(session.SessionURL, "/stream")
+
+			if session.HLSURL != "" {
+				t.Fatalf("hls_url = %q, want none", session.HLSURL)
+			}
+
+			stream := h.do(http.MethodGet, session.SessionURL, nil)
+			assertStatus(t, stream, http.StatusOK)
+
+			if body := readBody(t, stream); body != string(h.movie) {
+				t.Fatal("the stream is not the original file")
+			}
+
+			speed := h.do(http.MethodGet, base+"/speed?bytes=1048576", nil)
+			assertStatus(t, speed, http.StatusOK)
+
+			if body := readBody(t, speed); len(body) != 1<<20 {
+				t.Fatalf("speed body = %d bytes, want 1 MiB", len(body))
+			}
+
+			for _, query := range []string{"", "?bytes=0", "?bytes=01", "?bytes=10485761", "?bytes=abc"} {
+				resp := h.do(http.MethodGet, base+"/speed"+query, nil)
+				assertStatus(t, resp, http.StatusBadRequest)
+				errorCode(t, resp)
+			}
+
+			assertStatus(t, h.do(http.MethodGet, base+"/master.m3u8", nil), http.StatusNotFound)
+			assertStatus(t, h.do(http.MethodGet, base+"/seg/0.ts", nil), http.StatusNotFound)
+		})
+	}
+
+	if h.ffmpeg.count() != 0 {
+		t.Fatalf("file sessions started %d runs", h.ffmpeg.count())
+	}
+}
+
+func TestAFileSessionAnswerHasNoHLSURL(t *testing.T) {
+	h := newHarness(t)
+
+	body := readBody(t, h.postSession(h.sign(h.claims(movieRel))))
+	if strings.Contains(body, "hls_url") {
+		t.Fatalf("file session = %s, want no hls_url key", body)
+	}
+}
+
+func TestSpeedNeedsALiveSession(t *testing.T) {
+	h := newHarness(t)
+
+	unknown := h.http.URL + "/v1/s/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA/speed?bytes=1"
+	assertStatus(t, h.do(http.MethodGet, unknown, nil), http.StatusNotFound)
 }

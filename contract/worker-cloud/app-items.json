@@ -16,7 +16,25 @@
         "container": "matroska",
         "video_codec": "hevc",
         "width": 1920,
-        "height": 800
+        "height": 800,
+        "bitrate": 6604800,
+        "video_range": "hdr10",
+        "bit_depth": 10,
+        "audio_streams": [
+          {
+            "index": 1,
+            "codec": "eac3",
+            "channels": 6,
+            "language": "eng",
+            "default": true
+          },
+          {
+            "index": 2,
+            "codec": "aac",
+            "channels": 2,
+            "default": false
+          }
+        ]
       },
       {
         "id": 1043,
