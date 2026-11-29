@@ -20,6 +20,22 @@ import (
 // about this length (KeyframeTimeline).
 const SegmentSeconds = 6
 
+// LiveSegmentSeconds is the HLS segment length of a relayed live channel:
+// shorter than an item's, so a channel starts sooner.
+const LiveSegmentSeconds = 4
+
+// LiveInput is the -i of a live run: the relay pipes the upstream bytes into
+// ffmpeg's stdin, so ffmpeg never opens a URL.
+const LiveInput = "pipe:0"
+
+// LiveAudio is the audio of every live run: stereo AAC, which every browser
+// decodes, whatever the channel carries (often AC-3 or MP2).
+var LiveAudio = AudioSpec{
+	Codec:    AudioAAC,
+	Channels: 2,
+	Kbps:     128,
+}
+
 // PlaylistName is the playlist ffmpeg writes in the output directory of an
 // encode. The session serves its own precomputed playlist, never this one.
 const PlaylistName = "ffmpeg.m3u8"
@@ -184,7 +200,7 @@ func Args(
 	if spec.Mode == ModeTranscode {
 		var err error
 
-		device, video, err = encodeArgs(spec.Video, facts, encoder)
+		device, video, err = encodeArgs(spec.Video, facts, encoder, SegmentSeconds)
 		if err != nil {
 			return nil, err
 		}
@@ -276,6 +292,76 @@ func SubtitleArgs(facts scan.Facts, input string, outputs []SubtitleOutput) ([]s
 	return args, nil
 }
 
+// LiveArgs is the ffmpeg argv of a relayed live channel: it reads MPEG-TS
+// from its stdin (LiveInput), the only thing it may open, and writes an
+// EVENT playlist of LiveSegmentSeconds .ts segments into outDir, audio as
+// LiveAudio. video is VideoCopy, only for an h264 channel, or a VideoH264
+// encode by encoder (ChooseEncoder's); facts are the probed head of the
+// channel. It fails with ErrInvalidSpec for any other video, ErrUnknownFacts
+// for a head without video, and as Args does for an encode it cannot drive.
+func LiveArgs(video VideoSpec, facts scan.Facts, encoder capability.Encoder, outDir string) ([]string, error) {
+	// 1. Refuse what a browser could not play before building anything.
+	if facts.VideoCodec == "" {
+		return nil, fmt.Errorf("%w: no video stream", ErrUnknownFacts)
+	}
+
+	if err := video.validate(); err != nil {
+		return nil, err
+	}
+
+	device := []string{}
+	output := []string{
+		"-c:v", "copy",
+	}
+
+	switch video.Codec {
+	case VideoCopy:
+		if facts.VideoCodec != string(VideoH264) {
+			return nil, fmt.Errorf("%w: copy of %q video", ErrInvalidSpec, facts.VideoCodec)
+		}
+	case VideoH264:
+		var err error
+
+		device, output, err = encodeArgs(video, facts, encoder, LiveSegmentSeconds)
+		if err != nil {
+			return nil, err
+		}
+	default:
+		return nil, fmt.Errorf("%w: live video %q", ErrInvalidSpec, video.Codec)
+	}
+
+	// 2. Input: stdin alone, read as MPEG-TS, so no probe of the bytes can
+	// steer ffmpeg to another demuxer or protocol.
+	args := []string{
+		"-hide_banner",
+		"-nostdin",
+		"-loglevel", "error",
+		"-y",
+	}
+	args = append(args, device...)
+	args = append(args,
+		"-protocol_whitelist", "pipe",
+		"-f", "mpegts",
+		"-i", LiveInput,
+		"-map", "0:V:0",
+		"-map", "0:a:0?",
+	)
+
+	// 3. Streams, then the growing playlist.
+	args = append(args, output...)
+	args = append(args, audioArgs(LiveAudio)...)
+
+	return append(args,
+		"-f", "hls",
+		"-hls_time", strconv.Itoa(LiveSegmentSeconds),
+		"-hls_playlist_type", "event",
+		"-hls_list_size", "0",
+		"-hls_segment_type", "mpegts",
+		"-hls_segment_filename", segmentPattern(SegmentTS, outDir),
+		filepath.Join(outDir, PlaylistName),
+	), nil
+}
+
 func (s Spec) validate() error {
 	switch s.Mode {
 	case ModeDirect:
@@ -335,8 +421,13 @@ func (a AudioSpec) validate() error {
 }
 
 // encodeArgs gives the device options that precede the input and the video
-// output options for one encode.
-func encodeArgs(video VideoSpec, facts scan.Facts, encoder capability.Encoder) ([]string, []string, error) {
+// output options for one encode cut every segmentSeconds.
+func encodeArgs(
+	video VideoSpec,
+	facts scan.Facts,
+	encoder capability.Encoder,
+	segmentSeconds int,
+) ([]string, []string, error) {
 	if encoder.Codec != string(video.Codec) {
 		return nil, nil, fmt.Errorf("%w: encoder %s for %s", ErrInvalidSpec, encoder.Name, video.Codec)
 	}
@@ -356,7 +447,7 @@ func encodeArgs(video VideoSpec, facts scan.Facts, encoder capability.Encoder) (
 		return nil, nil, err
 	}
 
-	keyframes, err := keyframeArgs(fam, facts.FrameRate)
+	keyframes, err := keyframeArgs(fam, facts.FrameRate, segmentSeconds)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -493,15 +584,16 @@ func scaleFilter(fam family, target int, facts scan.Facts) (string, error) {
 	return "scale=" + strconv.Itoa(int(width)) + ":" + strconv.Itoa(height), nil
 }
 
-// keyframeArgs puts a keyframe at every segment boundary. Every family but
-// v4l2m2m honours forced keyframes on the time grid; with -copyts, t counts
-// from the first encoded frame (ffmpeg_enc.c ref_pts), so the grid needs no
-// seek offset. The fixed-GOP families also take -g of one segment, rounded
-// up, as an upper bound, which needs the frame rate; v4l2m2m has only that
-// GOP, so a frame rate that is not a whole multiple drifts there.
-func keyframeArgs(fam family, frameRate float64) ([]string, error) {
+// keyframeArgs puts a keyframe at every segment boundary, a segment being
+// segmentSeconds long. Every family but v4l2m2m honours forced keyframes on
+// the time grid; with -copyts, t counts from the first encoded frame
+// (ffmpeg_enc.c ref_pts), so the grid needs no seek offset. The fixed-GOP
+// families also take -g of one segment, rounded up, as an upper bound, which
+// needs the frame rate; v4l2m2m has only that GOP, so a frame rate that is
+// not a whole multiple drifts there.
+func keyframeArgs(fam family, frameRate float64, segmentSeconds int) ([]string, error) {
 	forced := []string{
-		"-force_key_frames", "expr:gte(t,n_forced*" + strconv.Itoa(SegmentSeconds) + ")",
+		"-force_key_frames", "expr:gte(t,n_forced*" + strconv.Itoa(segmentSeconds) + ")",
 	}
 
 	if fam == familyX264 || fam == familyVAAPI {
@@ -512,7 +604,7 @@ func keyframeArgs(fam family, frameRate float64) ([]string, error) {
 		return nil, fmt.Errorf("%w: a fixed GOP needs the frame rate", ErrUnknownFacts)
 	}
 
-	gop := strconv.Itoa(int(math.Ceil(frameRate*SegmentSeconds - 1e-9)))
+	gop := strconv.Itoa(int(math.Ceil(frameRate*float64(segmentSeconds) - 1e-9)))
 
 	switch fam {
 	case familyV4L2M2M:

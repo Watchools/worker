@@ -16,6 +16,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -24,6 +25,7 @@ import (
 
 	"github.com/watchools/worker/internal/capability"
 	"github.com/watchools/worker/internal/grant"
+	"github.com/watchools/worker/internal/relay"
 	"github.com/watchools/worker/internal/scan"
 	"github.com/watchools/worker/internal/state"
 	"github.com/watchools/worker/internal/transcode"
@@ -49,6 +51,7 @@ type harness struct {
 
 	encoders []capability.Encoder
 	ffmpeg   *fakeFFmpeg
+	live     *stubLive
 
 	mu     sync.Mutex
 	now    time.Time
@@ -91,6 +94,7 @@ func newHarnessWith(t *testing.T, encoders ...capability.Encoder) *harness {
 		now:      time.Unix(1795900000, 0),
 		encoders: encoders,
 		ffmpeg:   newFakeFFmpeg(),
+		live:     &stubLive{},
 	}
 
 	h.writeFile(movieRel, h.movie)
@@ -112,6 +116,7 @@ func newHarnessWith(t *testing.T, encoders ...capability.Encoder) *harness {
 		CacheRoot:  t.TempDir(),
 		Start:      h.ffmpeg.start,
 		Keyframes:  everySixSeconds,
+		Live:       h.live,
 		WebOrigins: h.webOrigins,
 		CORSOrigins: []string{
 			envOrigin,
@@ -1798,14 +1803,59 @@ func TestTheRelayRoutesAreMountedBehindTheSameGuarantees(t *testing.T) {
 		t.Fatalf("relay_url = %q, want it on %s", answer.RelayURL, h.http.URL)
 	}
 
-	// 3. The live route is there, CORS and no-store included.
+	// 3. The live routes reach the configured live handler, CORS and
+	// no-store included.
 	live := h.do(http.MethodPost, answer.RelayURL+"/live", map[string]string{"Origin": webOrigin})
-	assertStatus(t, live, http.StatusNotImplemented)
+	assertStatus(t, live, http.StatusAccepted)
 	assertAllowed(t, live, webOrigin)
 
-	// 4. Revoking every session ends the relay sessions too.
+	// 4. Revoking every session ends the relay sessions, and their live
+	// channels, too.
 	h.server.RevokeAll()
 	assertStatus(t, h.do(http.MethodDelete, answer.RelayURL, nil), http.StatusNotFound)
+
+	if calls := h.live.recorded(); !slices.Equal(calls, []string{"start", "end"}) {
+		t.Fatalf("live calls = %v, want start then end", calls)
+	}
+}
+
+// stubLive is the live handler of the harness; it records its calls.
+type stubLive struct {
+	mu    sync.Mutex
+	calls []string
+}
+
+func (l *stubLive) record(call string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	l.calls = append(l.calls, call)
+}
+
+func (l *stubLive) recorded() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	return slices.Clone(l.calls)
+}
+
+func (l *stubLive) Start(w http.ResponseWriter, _ *http.Request, _ *relay.Session) {
+	l.record("start")
+	w.WriteHeader(http.StatusAccepted)
+}
+
+func (l *stubLive) Stop(w http.ResponseWriter, _ *http.Request, _ *relay.Session) {
+	l.record("stop")
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (l *stubLive) Serve(w http.ResponseWriter, _ *http.Request, _ *relay.Session) {
+	l.record("serve")
+	w.WriteHeader(http.StatusOK)
+}
+
+func (l *stubLive) End(*relay.Session) {
+	l.record("end")
 }
 
 func TestDeleteEndsAPlaybackSessionAndFreesItsTranscodeSlot(t *testing.T) {

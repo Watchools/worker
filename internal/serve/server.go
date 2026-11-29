@@ -77,6 +77,8 @@ type Config struct {
 	// RelayAllowLAN is the owner's relay-allow-lan: relay fetches may reach
 	// the home network.
 	RelayAllowLAN bool
+	// Live serves the relay's live channels; nil answers their routes 501.
+	Live relay.LiveHandler
 	// Logger takes the relay's lines, which name session and source ids
 	// only; nil discards them.
 	Logger *log.Logger
@@ -160,6 +162,7 @@ func New(config Config) *Server {
 		Now:      now,
 		Logger:   config.Logger,
 		Base:     s.sessionBase,
+		Live:     config.Live,
 	})
 	s.relay.Mount(s.mux)
 

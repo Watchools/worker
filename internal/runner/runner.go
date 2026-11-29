@@ -24,6 +24,7 @@ import (
 	"github.com/watchools/worker/internal/capability"
 	"github.com/watchools/worker/internal/cloud"
 	"github.com/watchools/worker/internal/grant"
+	"github.com/watchools/worker/internal/relay"
 	"github.com/watchools/worker/internal/scan"
 	"github.com/watchools/worker/internal/serve"
 	"github.com/watchools/worker/internal/state"
@@ -605,6 +606,16 @@ func (r *Runner) activate() {
 	r.scans = map[string][]scan.Item{}
 	r.unsent = map[string]bool{}
 	r.treeHash = [sha256.Size]byte{}
+
+	// The live channels share the transcode cache root, in their own live
+	// subdirectory, emptied here as the transcodes' is by serve.New.
+	live := relay.NewLive(relay.LiveConfig{
+		Policy:    relay.Policy{AllowLAN: r.config.RelayAllowLAN},
+		CacheRoot: cacheRoot(r.config.StateDir),
+		Encoders:  r.capability.Encoders,
+		Logger:    r.log,
+	})
+
 	r.server = serve.New(serve.Config{
 		WorkerID:      r.state.WorkerID,
 		Index:         r.index,
@@ -614,6 +625,7 @@ func (r *Runner) activate() {
 		Capability:    r.capability,
 		CacheRoot:     cacheRoot(r.config.StateDir),
 		RelayAllowLAN: r.config.RelayAllowLAN,
+		Live:          live,
 		Logger:        r.log,
 		WebOrigins:    r.currentWebOrigins,
 		CORSOrigins:   r.config.CORSOrigins,

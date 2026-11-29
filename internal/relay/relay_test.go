@@ -66,15 +66,15 @@ func newHarness(t *testing.T) *harness {
 	t.Helper()
 
 	live := &recordingLive{}
-	h := newHarnessWith(t, live)
+	h := newHarnessWith(t, func(*harness) LiveHandler { return live })
 	h.live = live
 
 	return h
 }
 
-// newHarnessWith serves the live routes with live; nil is the relay's own
-// default.
-func newHarnessWith(t *testing.T, live LiveHandler) *harness {
+// newHarnessWith serves the live routes with the handler live builds on the
+// harness's network; nil is the relay's own default.
+func newHarnessWith(t *testing.T, live func(h *harness) LiveHandler) *harness {
 	t.Helper()
 
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
@@ -104,13 +104,18 @@ func newHarnessWith(t *testing.T, live LiveHandler) *harness {
 		{Kid: h.kid, Pub: base64.RawURLEncoding.EncodeToString(pub)},
 	}
 
-	h.relay = New(Config{
+	config := Config{
 		Verifier: grant.NewVerifier(workerID, func() []state.CloudKey { return keys }, h.clock),
 		Policy:   h.net.policy(false),
 		Now:      h.clock,
 		Logger:   log.New(h.logs, "", 0),
-		Live:     live,
-	})
+	}
+
+	if live != nil {
+		config.Live = live(h)
+	}
+
+	h.relay = New(config)
 
 	mux := http.NewServeMux()
 	h.relay.Mount(mux)

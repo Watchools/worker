@@ -1,0 +1,1206 @@
+package relay
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"math"
+	"mime"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/watchools/worker/internal/capability"
+	"github.com/watchools/worker/internal/scan"
+	"github.com/watchools/worker/internal/transcode"
+)
+
+// LiveIdleAfter is how long a live channel runs without a request before its
+// ffmpeg is killed and its upstream closed. The session stays open, so the
+// app starts the channel again after a longer pause.
+const LiveIdleAfter = 12 * time.Second
+
+const (
+	// liveDir is the directory below the cache root Live owns.
+	liveDir = "live"
+	// defaultHeadBytes is how much of a channel the probe reads before ffmpeg
+	// starts; the same bytes are then replayed into ffmpeg.
+	defaultHeadBytes = 2 << 20
+	// defaultWait is how long a variant playlist request waits for the first
+	// complete segment.
+	defaultWait = 20 * time.Second
+	// liveKeep is how many segments behind the newest stay on disk: ten
+	// minutes, so a long watch cannot fill the disk.
+	liveKeep = 600 / transcode.LiveSegmentSeconds
+	// copyBandwidth is the BANDWIDTH a copied channel declares; its real rate
+	// is unknown, and a single variant makes the value advisory.
+	copyBandwidth = 8_000_000
+	// maxLiveBody bounds POST /v1/r/{token}/live: a stream id or one URL.
+	maxLiveBody = 8 << 10
+	// maxStreamIDDigits bounds an Xtream stream id.
+	maxStreamIDDigits = 20
+	// maxLiveHeight is the height a transcoded channel is held to.
+	maxLiveHeight = 1080
+	// defaultLiveHeight stands in when the probe read no height.
+	defaultLiveHeight = 720
+	// providerBusy is the status a one-connection panel answers while
+	// another stream of the login is open (mpv_engine.dart's 509 wait).
+	providerBusy = 509
+
+	probeTimeout = 15 * time.Second
+	liveSweep    = time.Second
+	masterName   = "master.m3u8"
+	variantName  = "index.m3u8"
+	playlistType = "application/vnd.apple.mpegurl"
+)
+
+// livePoll is how often a variant request waiting for its first segment
+// looks again.
+var livePoll = 50 * time.Millisecond
+
+// Why a channel's context ended; the owner of the channel reads the cause.
+var (
+	errReplaced    = errors.New("relay: live channel replaced")
+	errStopped     = errors.New("relay: live channel stopped")
+	errIdle        = errors.New("relay: live channel idle")
+	errOpenTimeout = errors.New("relay: live channel open timed out")
+	errClientGone  = errors.New("relay: live request gone")
+	errFinished    = errors.New("relay: live channel finished")
+	errNoVideo     = errors.New("relay: live head has no video")
+)
+
+// LiveStarter starts ffmpeg with args, stdin feeding it. It owns stdin and
+// closes it once ffmpeg holds its own copy, or once the start failed.
+type LiveStarter func(args []string, stdin *os.File) (transcode.Process, error)
+
+// LiveProber reads the facts of a channel from its first bytes. It must not
+// open anything but the head it is given.
+type LiveProber func(ctx context.Context, head []byte) (scan.Facts, error)
+
+// LiveConfig wires a Live.
+type LiveConfig struct {
+	// Policy is the dial policy of every upstream fetch, the owner's
+	// relay-allow-lan included.
+	Policy Policy
+	// CacheRoot is the directory Live writes below, in its own live
+	// subdirectory, which NewLive empties.
+	CacheRoot string
+	// Encoders are this machine's measured encoders; a channel that is not
+	// h264 is encoded to h264 by the one ChooseEncoder picks.
+	Encoders []capability.Encoder
+	// Start runs ffmpeg; nil runs the ffmpeg on PATH.
+	Start LiveStarter
+	// Probe reads a channel's head; nil runs the ffprobe on PATH.
+	Probe LiveProber
+	// Now is the idle clock; nil is time.Now.
+	Now func() time.Time
+	// Logger takes one line per channel started, failed or ended, naming the
+	// relay session id and the Xtream stream id only; nil discards them.
+	Logger *log.Logger
+}
+
+// Live is the relay's LiveHandler: it fetches one channel per relay session
+// itself, pipes it into its own ffmpeg and serves the HLS ffmpeg writes. A
+// session never holds more than one upstream: a new channel closes the old
+// upstream before it dials. It is safe for concurrent use.
+type Live struct {
+	policy   Policy
+	dir      string
+	encoders []capability.Encoder
+	start    LiveStarter
+	probe    LiveProber
+	now      func() time.Time
+	log      *log.Logger
+	// clearErr is why the cache directory could not be emptied; every Start
+	// fails with it.
+	clearErr error
+
+	headBytes   int
+	wait        time.Duration
+	openTimeout time.Duration
+
+	mu       sync.Mutex
+	sessions map[string]*liveSession
+	sweeping bool
+
+	// sweepMu runs one sweep at a time, so an idle stop has finished when a
+	// second sweep returns.
+	sweepMu sync.Mutex
+}
+
+// liveSession is the live state of one relay session. Live.mu guards it.
+type liveSession struct {
+	// next is the number of the next channel; a number is never reused, so
+	// a replaced channel's URLs answer 404.
+	next    int
+	current *channel
+	// last is when the session's channel last had a request.
+	last time.Time
+}
+
+// NewLive builds the Live for config and empties its cache directory, since
+// no channel survives a restart.
+func NewLive(config LiveConfig) *Live {
+	l := &Live{
+		policy:      config.Policy,
+		dir:         filepath.Join(config.CacheRoot, liveDir),
+		encoders:    config.Encoders,
+		start:       config.Start,
+		probe:       config.Probe,
+		now:         config.Now,
+		log:         config.Logger,
+		headBytes:   defaultHeadBytes,
+		wait:        defaultWait,
+		openTimeout: Timeout,
+		sessions:    map[string]*liveSession{},
+	}
+
+	if l.start == nil {
+		l.start = startLiveFFmpeg
+	}
+
+	if l.probe == nil {
+		l.probe = probeHead
+	}
+
+	if l.now == nil {
+		l.now = time.Now
+	}
+
+	if l.log == nil {
+		l.log = log.New(io.Discard, "", 0)
+	}
+
+	if err := os.RemoveAll(l.dir); err != nil {
+		l.clearErr = fmt.Errorf("clear live cache: %w", err)
+	}
+
+	return l
+}
+
+// Start answers POST /v1/r/{token}/live: {"stream_id"} on an Xtream session,
+// {"entry_url"} on an M3U one, 200 {"hls_url"} once ffmpeg runs. The previous
+// channel of the session is stopped, its upstream closed, before the new one
+// is fetched.
+func (l *Live) Start(w http.ResponseWriter, r *http.Request, session *Session) {
+	// 1. Build the upstream URL; a body the relay refuses stops nothing.
+	target, label, code := liveTarget(w, r, session)
+	if code != "" {
+		writeError(w, http.StatusBadRequest, code)
+
+		return
+	}
+
+	if l.clearErr != nil {
+		writeError(w, http.StatusInternalServerError, "cache_unavailable")
+
+		return
+	}
+
+	// 2. Take the session's channel slot; the old upstream is gone on return.
+	ch := l.replace(session)
+
+	// 3. Fetch, probe and start ffmpeg.
+	failure := l.open(r, session, ch, target)
+	if failure != nil {
+		l.drop(session, ch)
+		l.log.Printf("Relay session %s: live %d failed: %s.", session.ID(), ch.n, failure.code)
+		writeJSON(w, failure.status, failure.body())
+
+		return
+	}
+
+	l.log.Printf("Relay session %s: live %d started for %s.", session.ID(), ch.n, label)
+
+	writeJSON(w, http.StatusOK, map[string]string{
+		"hls_url": session.URL() + "/live/" + strconv.Itoa(ch.n) + "/" + masterName,
+	})
+}
+
+// Stop answers DELETE /v1/r/{token}/live with 204, the channel stopped and
+// its upstream closed, whether or not one ran.
+func (l *Live) Stop(w http.ResponseWriter, _ *http.Request, session *Session) {
+	l.mu.Lock()
+
+	var ch *channel
+
+	if state := l.sessions[session.ID()]; state != nil {
+		ch, state.current = state.current, nil
+	}
+
+	l.mu.Unlock()
+
+	if ch != nil {
+		ch.stop(errStopped)
+	}
+
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// Serve answers GET /v1/r/{token}/live/{n}/{master.m3u8,index.m3u8,seg/{i}.ts}
+// for the session's current channel n; any other n is 404.
+func (l *Live) Serve(w http.ResponseWriter, r *http.Request, session *Session) {
+	raw, file, _ := strings.Cut(r.PathValue("rest"), "/")
+
+	n, ok := transcode.ParseIndex(raw)
+	if !ok {
+		writeError(w, http.StatusNotFound, "not_found")
+
+		return
+	}
+
+	ch := l.touch(session, n)
+	if ch == nil {
+		writeError(w, http.StatusNotFound, "not_found")
+
+		return
+	}
+
+	switch {
+	case file == masterName:
+		w.Header().Set("Content-Type", playlistType)
+		_, _ = fmt.Fprintf(w, "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-STREAM-INF:BANDWIDTH=%d\n%s\n", ch.rate(), variantName)
+	case file == variantName:
+		l.variant(w, r, session, ch)
+	default:
+		l.segment(w, r, ch, file)
+	}
+}
+
+// End stops the session's channel and removes its files; the relay calls it
+// once when the session ends.
+func (l *Live) End(session *Session) {
+	l.mu.Lock()
+	state := l.sessions[session.ID()]
+	delete(l.sessions, session.ID())
+	l.mu.Unlock()
+
+	if state != nil && state.current != nil {
+		state.current.stop(errStopped)
+	}
+
+	_ = os.RemoveAll(filepath.Join(l.dir, session.ID()))
+}
+
+// liveRequest is the body of POST /v1/r/{token}/live.
+type liveRequest struct {
+	StreamID *string `json:"stream_id"`
+	EntryURL *string `json:"entry_url"`
+}
+
+// liveTarget is the upstream URL of the body's channel and the name a log
+// line may give it, or the error code to answer 400 with.
+func liveTarget(w http.ResponseWriter, r *http.Request, session *Session) (*url.URL, string, string) {
+	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxLiveBody))
+
+	var body liveRequest
+
+	if decoder.Decode(&body) != nil || decoder.Decode(&struct{}{}) != io.EOF {
+		return nil, "", "invalid_request"
+	}
+
+	switch session.credential.Kind {
+	case SourceXtream:
+		if body.StreamID == nil || body.EntryURL != nil {
+			return nil, "", "invalid_request"
+		}
+
+		if !validStreamID(*body.StreamID) {
+			return nil, "", "invalid_stream"
+		}
+
+		return xtreamLiveURL(session, *body.StreamID), "stream " + *body.StreamID, ""
+	case SourceM3U:
+		if body.EntryURL == nil || body.StreamID != nil {
+			return nil, "", "invalid_request"
+		}
+
+		entry, ok := fetchURL(*body.EntryURL)
+		if !ok {
+			return nil, "", "invalid_entry"
+		}
+
+		entry.Fragment = ""
+
+		return entry, "an M3U entry", ""
+	}
+
+	return nil, "", "invalid_request"
+}
+
+// validStreamID reports an Xtream stream id: ASCII digits only, so it cannot
+// add a path segment or a query to the URL it ends.
+func validStreamID(id string) bool {
+	if id == "" || len(id) > maxStreamIDDigits {
+		return false
+	}
+
+	for _, c := range []byte(id) {
+		if c < '0' || c > '9' {
+			return false
+		}
+	}
+
+	return true
+}
+
+// xtreamLiveURL is {base}/live/{user}/{pass}/{id}.ts on the session's panel,
+// the login escaped as path segments.
+func xtreamLiveURL(session *Session, id string) *url.URL {
+	credential := session.credential
+	target := *session.base
+	prefix := strings.TrimSuffix(target.Path, "/")
+	rawPrefix := strings.TrimSuffix(target.EscapedPath(), "/")
+
+	target.Path = prefix + "/live/" + credential.Username + "/" + credential.Password + "/" + id + ".ts"
+	target.RawPath = rawPrefix + "/live/" + url.PathEscape(credential.Username) + "/" +
+		url.PathEscape(credential.Password) + "/" + id + ".ts"
+
+	return &target
+}
+
+// replace makes a new channel the session's current one and stops the one it
+// replaces, closing its upstream, before returning.
+func (l *Live) replace(session *Session) *channel {
+	l.mu.Lock()
+
+	state := l.sessions[session.ID()]
+	if state == nil {
+		state = &liveSession{}
+		l.sessions[session.ID()] = state
+	}
+
+	old := state.current
+	ch := l.newChannel(session.ID(), state.next)
+	state.next++
+	state.current = ch
+	state.last = l.now()
+
+	if !l.sweeping {
+		l.sweeping = true
+
+		go l.reap()
+	}
+
+	l.mu.Unlock()
+
+	if old != nil {
+		old.stop(errReplaced)
+	}
+
+	return ch
+}
+
+// drop forgets ch after its open failed, unless a newer channel replaced it.
+func (l *Live) drop(session *Session, ch *channel) {
+	l.mu.Lock()
+
+	if state := l.sessions[session.ID()]; state != nil && state.current == ch {
+		state.current = nil
+	}
+
+	l.mu.Unlock()
+
+	_ = os.RemoveAll(ch.dir)
+}
+
+// touch is the session's current channel when it is number n, its idle clock
+// restarted; nil otherwise.
+func (l *Live) touch(session *Session, n int) *channel {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	state := l.sessions[session.ID()]
+	if state == nil || state.current == nil || state.current.n != n {
+		return nil
+	}
+
+	state.last = l.now()
+
+	return state.current
+}
+
+func (l *Live) isCurrent(session *Session, ch *channel) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	state := l.sessions[session.ID()]
+
+	return state != nil && state.current == ch
+}
+
+// liveFailure is a refused open: the answer's status and code, and the
+// upstream status for upstream_status.
+type liveFailure struct {
+	status   int
+	code     string
+	upstream int
+}
+
+func (f *liveFailure) body() map[string]any {
+	body := map[string]any{
+		"error": f.code,
+	}
+
+	if f.upstream != 0 {
+		body["status"] = f.upstream
+	}
+
+	return body
+}
+
+func failed(status int, code string) *liveFailure {
+	return &liveFailure{status: status, code: code}
+}
+
+// open fetches target for ch, probes its head and starts ffmpeg on it; on
+// success the run goroutine owns ch, else ch is finished on return.
+func (l *Live) open(r *http.Request, session *Session, ch *channel, target *url.URL) *liveFailure {
+	// 1. The open ends at its deadline, or when the POST is abandoned.
+	timer := time.AfterFunc(l.openTimeout, func() { ch.cancel(errOpenTimeout) })
+	defer timer.Stop()
+
+	stopWatch := context.AfterFunc(r.Context(), func() { ch.cancel(errClientGone) })
+	defer stopWatch()
+
+	// 2. Fetch from nothing the browser sent but the session's user agent.
+	upstream, err := http.NewRequestWithContext(ch.ctx, http.MethodGet, target.String(), nil)
+	if err != nil {
+		ch.finish()
+
+		return failed(http.StatusBadGateway, "upstream_failed")
+	}
+
+	if session.userAgent != "" {
+		upstream.Header.Set("User-Agent", session.userAgent)
+	}
+
+	resp, err := ch.client.Do(upstream)
+	if err != nil {
+		failure := openError(ch, err)
+		ch.finish()
+
+		return failure
+	}
+
+	// 3. Read and check the head; every failure past here closes the body.
+	head, failure := l.readHead(ch, resp)
+	if failure != nil {
+		_ = resp.Body.Close()
+		ch.finish()
+
+		return failure
+	}
+
+	// 4. Start ffmpeg on a pipe the run goroutine fills.
+	process, stdin, failure := l.launch(ch, head)
+	if failure != nil {
+		_ = resp.Body.Close()
+		ch.finish()
+
+		return failure
+	}
+
+	go l.run(session, ch, process, stdin, head, resp.Body)
+
+	return nil
+}
+
+// readHead refuses an upstream answer that is no MPEG-TS channel and returns
+// the first headBytes of one.
+func (l *Live) readHead(ch *channel, resp *http.Response) ([]byte, *liveFailure) {
+	switch {
+	case resp.StatusCode == providerBusy:
+		return nil, failed(http.StatusServiceUnavailable, "provider_busy")
+	case resp.StatusCode < 200 || resp.StatusCode > 299:
+		return nil, &liveFailure{status: http.StatusBadGateway, code: "upstream_status", upstream: resp.StatusCode}
+	case !streamContentType(resp.Header.Get("Content-Type")):
+		return nil, failed(http.StatusUnprocessableEntity, "unsupported_format")
+	}
+
+	head := make([]byte, l.headBytes)
+
+	n, err := io.ReadFull(resp.Body, head)
+	head = head[:n]
+
+	switch {
+	case ch.ctx.Err() != nil:
+		return nil, openError(ch, err)
+	case err != nil && !errors.Is(err, io.ErrUnexpectedEOF) && !errors.Is(err, io.EOF):
+		return nil, failed(http.StatusBadGateway, "upstream_unreachable")
+	case !tsSynced(head):
+		return nil, failed(http.StatusUnprocessableEntity, "unsupported_format")
+	}
+
+	return head, nil
+}
+
+// launch probes head, picks copy or an h264 encode, and starts ffmpeg; the
+// returned pipe is ffmpeg's stdin.
+func (l *Live) launch(ch *channel, head []byte) (transcode.Process, *os.File, *liveFailure) {
+	facts, err := l.probe(ch.ctx, head)
+
+	switch {
+	case ch.ctx.Err() != nil:
+		return nil, nil, openError(ch, err)
+	case err != nil:
+		return nil, nil, failed(http.StatusUnprocessableEntity, "unsupported_format")
+	}
+
+	video, encoder, err := l.liveVideo(facts)
+	if err != nil {
+		return nil, nil, failed(http.StatusConflict, "no_encoder")
+	}
+
+	args, err := transcode.LiveArgs(video, facts, encoder, ch.dir)
+
+	switch {
+	case errors.Is(err, transcode.ErrNoEncoder):
+		return nil, nil, failed(http.StatusConflict, "no_encoder")
+	case err != nil:
+		return nil, nil, failed(http.StatusUnprocessableEntity, "unsupported_format")
+	}
+
+	if err := os.MkdirAll(ch.dir, 0o700); err != nil {
+		return nil, nil, failed(http.StatusInternalServerError, "cache_unavailable")
+	}
+
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		return nil, nil, failed(http.StatusInternalServerError, "ffmpeg_failed")
+	}
+
+	process, err := l.start(args, reader)
+	if err != nil {
+		_ = writer.Close()
+
+		return nil, nil, failed(http.StatusInternalServerError, "ffmpeg_failed")
+	}
+
+	ch.setRate(video)
+
+	return process, writer, nil
+}
+
+// liveVideo copies an h264 channel and encodes any other to h264, at most
+// 1080 lines, with the encoder ChooseEncoder picks.
+func (l *Live) liveVideo(facts scan.Facts) (transcode.VideoSpec, capability.Encoder, error) {
+	if facts.VideoCodec == string(transcode.VideoH264) {
+		return transcode.VideoSpec{Codec: transcode.VideoCopy}, capability.Encoder{}, nil
+	}
+
+	height := facts.Height
+	if height <= 0 {
+		height = defaultLiveHeight
+	}
+
+	height = min(height, maxLiveHeight)
+
+	encoder, err := transcode.ChooseEncoder(transcode.VideoH264, height, facts.FrameRate, l.encoders)
+	if err != nil {
+		return transcode.VideoSpec{}, capability.Encoder{}, err
+	}
+
+	return transcode.VideoSpec{
+		Codec:  transcode.VideoH264,
+		Height: height,
+		Kbps:   liveKbps(height),
+	}, encoder, nil
+}
+
+// liveKbps is the video bitrate of a channel encoded to height lines.
+func liveKbps(height int) int {
+	switch {
+	case height <= 480:
+		return 1500
+	case height <= 720:
+		return 3000
+	default:
+		return 5000
+	}
+}
+
+// run pipes the head, then the rest of body, into ffmpeg until either ends
+// or ch is stopped, then closes the upstream and finishes ch.
+func (l *Live) run(
+	session *Session,
+	ch *channel,
+	process transcode.Process,
+	stdin *os.File,
+	head []byte,
+	body io.ReadCloser,
+) {
+	copied := make(chan struct{})
+
+	go func() {
+		defer close(copied)
+
+		_, _ = io.Copy(stdin, io.MultiReader(bytes.NewReader(head), body))
+		_ = stdin.Close()
+	}()
+
+	// 1. Wait for the end: ffmpeg exits, upstream ends (ffmpeg then drains
+	// what it got), or the channel is stopped.
+	select {
+	case <-process.Done():
+	case <-copied:
+		select {
+		case <-process.Done():
+		case <-ch.ctx.Done():
+		}
+	case <-ch.ctx.Done():
+	}
+
+	cause := context.Cause(ch.ctx)
+
+	// 2. Close the upstream before anything waits, then stop ffmpeg, which
+	// unblocks a pump writing to it.
+	ch.cancel(errFinished)
+	_ = body.Close()
+	ch.closeConns()
+	process.Kill()
+	<-copied
+
+	// 3. ffmpeg's error text is never logged: it may carry what it read.
+	switch {
+	case cause != nil:
+		l.log.Printf("Relay session %s: live %d stopped.", session.ID(), ch.n)
+	case process.Err() != nil:
+		l.log.Printf("Relay session %s: live %d ended: ffmpeg failed.", session.ID(), ch.n)
+	default:
+		l.log.Printf("Relay session %s: live %d ended.", session.ID(), ch.n)
+	}
+
+	ch.finish()
+}
+
+// variant answers ffmpeg's playlist with its complete segments only, waiting
+// up to wait for the first one.
+func (l *Live) variant(w http.ResponseWriter, r *http.Request, session *Session, ch *channel) {
+	deadline := time.Now().Add(l.wait)
+
+	entries, ended := ch.playlist()
+
+	for len(entries) == 0 && !ended && !ch.finished() && time.Now().Before(deadline) {
+		select {
+		case <-r.Context().Done():
+			return
+		case <-ch.done:
+		case <-time.After(livePoll):
+		}
+
+		entries, ended = ch.playlist()
+	}
+
+	if !l.isCurrent(session, ch) {
+		writeError(w, http.StatusNotFound, "not_found")
+
+		return
+	}
+
+	target := float64(transcode.LiveSegmentSeconds)
+	for _, entry := range entries {
+		target = max(target, entry.duration)
+	}
+
+	var out strings.Builder
+
+	fmt.Fprintf(&out, "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:%d\n", int(math.Ceil(target)))
+	out.WriteString("#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:EVENT\n")
+
+	for _, entry := range entries {
+		fmt.Fprintf(&out, "#EXTINF:%s,\nseg/%d.ts\n", entry.extinf, entry.index)
+	}
+
+	if ended {
+		out.WriteString("#EXT-X-ENDLIST\n")
+	}
+
+	w.Header().Set("Content-Type", playlistType)
+	_, _ = io.WriteString(w, out.String())
+}
+
+// segment serves seg/{i}.ts once ffmpeg's playlist lists it as complete.
+func (l *Live) segment(w http.ResponseWriter, r *http.Request, ch *channel, file string) {
+	raw, ok := strings.CutPrefix(file, "seg/")
+	if ok {
+		raw, ok = strings.CutSuffix(raw, ".ts")
+	}
+
+	index, valid := transcode.ParseIndex(raw)
+	if !ok || !valid || !ch.complete(index) {
+		writeError(w, http.StatusNotFound, "not_found")
+
+		return
+	}
+
+	segment, err := os.Open(ch.segmentPath(index))
+	if err != nil {
+		writeError(w, http.StatusNotFound, "not_found")
+
+		return
+	}
+	defer segment.Close()
+
+	w.Header().Set("Content-Type", "video/mp2t")
+	http.ServeContent(w, r, "", time.Time{}, segment)
+}
+
+// reap sweeps every second until no channel is left.
+func (l *Live) reap() {
+	ticker := time.NewTicker(liveSweep)
+	defer ticker.Stop()
+
+	for range ticker.C {
+		if !l.sweep() {
+			return
+		}
+	}
+}
+
+// sweep stops every channel idle for LiveIdleAfter, trims the rest, and
+// reports whether any channel is left.
+func (l *Live) sweep() bool {
+	l.sweepMu.Lock()
+	defer l.sweepMu.Unlock()
+
+	now := l.now()
+
+	var idle, active []*channel
+
+	l.mu.Lock()
+
+	for _, state := range l.sessions {
+		switch {
+		case state.current == nil:
+		case now.Sub(state.last) >= LiveIdleAfter:
+			idle = append(idle, state.current)
+			state.current = nil
+		default:
+			active = append(active, state.current)
+		}
+	}
+
+	if len(active) == 0 {
+		l.sweeping = false
+	}
+
+	l.mu.Unlock()
+
+	for _, ch := range idle {
+		ch.stop(errIdle)
+	}
+
+	for _, ch := range active {
+		ch.trim()
+	}
+
+	return len(active) > 0
+}
+
+// channel is one started live channel: its upstream, its ffmpeg run and the
+// directory that run writes.
+type channel struct {
+	n      int
+	dir    string
+	client *http.Client
+	// ctx ends the upstream fetch; its cause tells why.
+	ctx    context.Context
+	cancel context.CancelCauseFunc
+	// done is closed once the upstream is closed and ffmpeg exited.
+	done chan struct{}
+
+	mu        sync.Mutex
+	conns     []net.Conn
+	closed    bool
+	bandwidth int
+	// trimmed is the lowest segment not yet removed by trim.
+	trimmed int
+}
+
+// newChannel builds channel n of a session with a client of its own, whose
+// connections the channel tracks, so stopping it closes them at once rather
+// than when the transport gets to it.
+func (l *Live) newChannel(sessionID string, n int) *channel {
+	ctx, cancel := context.WithCancelCause(context.Background())
+	ch := &channel{
+		n:         n,
+		dir:       filepath.Join(l.dir, sessionID, strconv.Itoa(n)),
+		ctx:       ctx,
+		cancel:    cancel,
+		done:      make(chan struct{}),
+		bandwidth: copyBandwidth,
+	}
+
+	policy := l.policy
+
+	dial := policy.Dial
+	if dial == nil {
+		dial = (&net.Dialer{
+			Timeout: dialTimeout,
+			Control: policy.control,
+		}).DialContext
+	}
+
+	policy.Dial = ch.track(dial)
+	ch.client = policy.Client()
+
+	return ch
+}
+
+// track records every connection dial opens for the channel and refuses one
+// once the channel closed its connections.
+func (c *channel) track(dial DialFunc) DialFunc {
+	return func(ctx context.Context, network, address string) (net.Conn, error) {
+		conn, err := dial(ctx, network, address)
+		if err != nil {
+			return nil, err
+		}
+
+		c.mu.Lock()
+		defer c.mu.Unlock()
+
+		if c.closed {
+			_ = conn.Close()
+
+			return nil, errFinished
+		}
+
+		c.conns = append(c.conns, conn)
+
+		return conn, nil
+	}
+}
+
+func (c *channel) closeConns() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	c.closed = true
+
+	for _, conn := range c.conns {
+		_ = conn.Close()
+	}
+
+	c.conns = nil
+}
+
+// finish closes the channel's connections and marks it ended; its owner, the
+// open or the run goroutine, calls it once.
+func (c *channel) finish() {
+	c.cancel(errFinished)
+	c.closeConns()
+	close(c.done)
+}
+
+func (c *channel) finished() bool {
+	select {
+	case <-c.done:
+		return true
+	default:
+		return false
+	}
+}
+
+// stop ends the channel for cause and returns once its upstream is closed,
+// its ffmpeg exited and its files are removed.
+func (c *channel) stop(cause error) {
+	c.cancel(cause)
+	<-c.done
+	_ = os.RemoveAll(c.dir)
+}
+
+func (c *channel) setRate(video transcode.VideoSpec) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if video.Codec == transcode.VideoH264 {
+		c.bandwidth = (video.Kbps + transcode.LiveAudio.Kbps) * 1000
+	}
+}
+
+func (c *channel) rate() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	return c.bandwidth
+}
+
+// playlistEntry is one complete segment of ffmpeg's playlist.
+type playlistEntry struct {
+	index    int
+	extinf   string
+	duration float64
+}
+
+// playlist reads the segments ffmpeg listed, which it does only once a
+// segment is closed, and whether it wrote the end of the list.
+func (c *channel) playlist() ([]playlistEntry, bool) {
+	raw, err := os.ReadFile(filepath.Join(c.dir, transcode.PlaylistName))
+	if err != nil {
+		return nil, false
+	}
+
+	var (
+		entries []playlistEntry
+		extinf  string
+		ended   bool
+	)
+
+	for line := range strings.Lines(string(raw)) {
+		line = strings.TrimSpace(line)
+
+		switch {
+		case line == "#EXT-X-ENDLIST":
+			ended = true
+		case strings.HasPrefix(line, "#EXTINF:"):
+			extinf, _, _ = strings.Cut(strings.TrimPrefix(line, "#EXTINF:"), ",")
+		case line != "" && !strings.HasPrefix(line, "#"):
+			raw, ok := strings.CutSuffix(line, ".ts")
+			index, valid := transcode.ParseIndex(raw)
+			duration, err := strconv.ParseFloat(extinf, 64)
+
+			if ok && valid && err == nil && duration > 0 {
+				entries = append(entries, playlistEntry{
+					index:    index,
+					extinf:   extinf,
+					duration: duration,
+				})
+			}
+
+			extinf = ""
+		}
+	}
+
+	return entries, ended
+}
+
+func (c *channel) complete(index int) bool {
+	entries, _ := c.playlist()
+
+	for _, entry := range entries {
+		if entry.index == index {
+			return true
+		}
+	}
+
+	return false
+}
+
+func (c *channel) segmentPath(index int) string {
+	return filepath.Join(c.dir, strconv.Itoa(index)+".ts")
+}
+
+// trim removes the segments more than liveKeep behind the newest complete
+// one. The EVENT playlist still lists them; a seek that far back is a 404.
+func (c *channel) trim() {
+	entries, _ := c.playlist()
+	if len(entries) == 0 {
+		return
+	}
+
+	keepFrom := entries[len(entries)-1].index - liveKeep
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	for ; c.trimmed < keepFrom; c.trimmed++ {
+		_ = os.Remove(c.segmentPath(c.trimmed))
+	}
+}
+
+// openError maps a failed open to its answer, the channel's own cause first.
+func openError(ch *channel, err error) *liveFailure {
+	switch context.Cause(ch.ctx) {
+	case errOpenTimeout:
+		return failed(http.StatusGatewayTimeout, "upstream_timeout")
+	case errReplaced, errStopped, errIdle, errClientGone, errFinished:
+		return failed(http.StatusConflict, "replaced")
+	}
+
+	status, code := fetchError(ch.ctx, err)
+
+	return failed(status, code)
+}
+
+// streamContentType refuses an answer that declares itself a playlist or a
+// document; anything else, no type included, may be MPEG-TS and is checked
+// by its sync bytes.
+func streamContentType(raw string) bool {
+	if raw == "" {
+		return true
+	}
+
+	mediaType, _, err := mime.ParseMediaType(raw)
+	if err != nil {
+		return false
+	}
+
+	switch {
+	case strings.Contains(mediaType, "mpegurl"),
+		strings.HasPrefix(mediaType, "text/"),
+		mediaType == "application/json",
+		mediaType == "application/xml":
+		return false
+	}
+
+	return true
+}
+
+// tsSynced reports a head that carries MPEG-TS: a sync byte within the first
+// packet length, and another one packet later when the head reaches it.
+func tsSynced(head []byte) bool {
+	const packet = 188
+
+	for at := 0; at < min(packet, len(head)); at++ {
+		if head[at] == 0x47 && (at+packet >= len(head) || head[at+packet] == 0x47) {
+			return len(head) >= packet
+		}
+	}
+
+	return false
+}
+
+// liveProcess is a started live ffmpeg as a transcode.Process.
+type liveProcess struct {
+	process *os.Process
+	done    chan struct{}
+	err     error
+}
+
+// startLiveFFmpeg runs the ffmpeg on PATH reading stdin. Its stdout and
+// stderr go nowhere, so nothing it says about its input reaches a log. It
+// needs no process group: it starts no child, and a worker that dies closes
+// the pipe, which ends ffmpeg at EOF.
+func startLiveFFmpeg(args []string, stdin *os.File) (transcode.Process, error) {
+	defer stdin.Close()
+
+	command := exec.Command("ffmpeg", args...)
+	command.Stdin = stdin
+
+	if err := command.Start(); err != nil {
+		return nil, err
+	}
+
+	process := &liveProcess{
+		process: command.Process,
+		done:    make(chan struct{}),
+	}
+
+	go func() {
+		process.err = command.Wait()
+		close(process.done)
+	}()
+
+	return process, nil
+}
+
+func (p *liveProcess) Done() <-chan struct{} {
+	return p.done
+}
+
+func (p *liveProcess) Err() error {
+	return p.err
+}
+
+// Kill ends ffmpeg and returns once it exited; os.Process refuses to signal
+// a process Wait has reaped, so a late kill reaches no reused pid.
+func (p *liveProcess) Kill() {
+	_ = p.process.Kill()
+	<-p.done
+}
+
+// probeStream is the part of ffprobe's json the live probe reads.
+type probeStream struct {
+	CodecType    string `json:"codec_type"`
+	CodecName    string `json:"codec_name"`
+	Width        int    `json:"width"`
+	Height       int    `json:"height"`
+	AvgFrameRate string `json:"avg_frame_rate"`
+	RFrameRate   string `json:"r_frame_rate"`
+}
+
+// probeHead runs the ffprobe on PATH on head through its stdin, read as
+// MPEG-TS, so it opens nothing else.
+func probeHead(ctx context.Context, head []byte) (scan.Facts, error) {
+	ctx, cancel := context.WithTimeout(ctx, probeTimeout)
+	defer cancel()
+
+	command := exec.CommandContext(ctx, "ffprobe",
+		"-v", "error",
+		"-protocol_whitelist", "pipe",
+		"-f", "mpegts",
+		"-of", "json",
+		"-show_entries", "stream=codec_type,codec_name,width,height,avg_frame_rate,r_frame_rate",
+		"-i", transcode.LiveInput,
+	)
+	command.Stdin = bytes.NewReader(head)
+
+	out, err := command.Output()
+	if err != nil {
+		return scan.Facts{}, fmt.Errorf("relay: probe the live head: %w", err)
+	}
+
+	return parseProbe(out)
+}
+
+// parseProbe reads the first video stream of ffprobe's json; a head without
+// one is errNoVideo.
+func parseProbe(raw []byte) (scan.Facts, error) {
+	var decoded struct {
+		Streams []probeStream `json:"streams"`
+	}
+
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		return scan.Facts{}, fmt.Errorf("relay: decode the live probe: %w", err)
+	}
+
+	for _, stream := range decoded.Streams {
+		if stream.CodecType != "video" || stream.CodecName == "" {
+			continue
+		}
+
+		rate := frameRate(stream.AvgFrameRate)
+		if rate == 0 {
+			rate = frameRate(stream.RFrameRate)
+		}
+
+		return scan.Facts{
+			VideoCodec: stream.CodecName,
+			Width:      stream.Width,
+			Height:     stream.Height,
+			FrameRate:  rate,
+			VideoRange: scan.RangeSDR,
+		}, nil
+	}
+
+	return scan.Facts{}, errNoVideo
+}
+
+// frameRate reads ffprobe's "num/den", 0 for 0/0 or anything unreadable.
+func frameRate(raw string) float64 {
+	num, den, ok := strings.Cut(raw, "/")
+	if !ok {
+		return 0
+	}
+
+	n, errNum := strconv.ParseFloat(num, 64)
+	d, errDen := strconv.ParseFloat(den, 64)
+
+	if errNum != nil || errDen != nil || d == 0 {
+		return 0
+	}
+
+	return n / d
+}
