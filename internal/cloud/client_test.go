@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -601,6 +602,23 @@ func TestPollDecodesRemoteAccessAndItsAbsence(t *testing.T) {
 	absent, err := client.Poll(context.Background(), PollRequest{})
 	if err != nil || absent.RemoteAccess != nil {
 		t.Fatalf("poll = %+v, %v; want no remote_access", absent, err)
+	}
+}
+
+func TestPollDecodesTheWebOriginsAndTheirAbsence(t *testing.T) {
+	fake, client := newFakeCloud(t)
+	fake.on("/api/v1/worker/poll", 200, `{"commands":[],"cloud_keys":[],"server_time":1,"poll_after":10,`+
+		`"web_origins":["https://watchools.com","http://localhost:5173"]}`)
+	fake.on("/api/v1/worker/poll", 200, `{"commands":[],"cloud_keys":[],"server_time":1,"poll_after":10}`)
+
+	listed, err := client.Poll(context.Background(), PollRequest{})
+	if err != nil || !slices.Equal(listed.WebOrigins, []string{"https://watchools.com", "http://localhost:5173"}) {
+		t.Fatalf("poll = %+v, %v; want both web origins", listed, err)
+	}
+
+	absent, err := client.Poll(context.Background(), PollRequest{})
+	if err != nil || len(absent.WebOrigins) != 0 {
+		t.Fatalf("poll = %+v, %v; want no web origins", absent, err)
 	}
 }
 

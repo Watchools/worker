@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log"
 	mathrand "math/rand/v2"
 	"net"
 	"net/http"
@@ -26,6 +27,7 @@ import (
 
 	"github.com/watchools/worker/internal/capability"
 	"github.com/watchools/worker/internal/grant"
+	"github.com/watchools/worker/internal/relay"
 	"github.com/watchools/worker/internal/scan"
 	"github.com/watchools/worker/internal/transcode"
 	"github.com/watchools/worker/internal/version"
@@ -38,19 +40,6 @@ const maxSessionBody = 16 << 10
 // to convert it. Text subtitles run to a few MB; an ASS file with embedded
 // fonts can be larger, and a bigger file is refused rather than buffered.
 const maxSubtitleBytes = 32 << 20
-
-// grantErrors maps each typed grant failure to the {error} code of its 401.
-var grantErrors = []struct {
-	err  error
-	code string
-}{
-	{grant.ErrSignature, "bad_signature"},
-	{grant.ErrUnknownKey, "unknown_key"},
-	{grant.ErrWorker, "wrong_worker"},
-	{grant.ErrExpired, "expired"},
-	{grant.ErrReplay, "replayed"},
-	{grant.ErrMalformed, "malformed_grant"},
-}
 
 // errNotServable covers every reason an indexed entry cannot be opened as
 // the file that was scanned; the client sees a 404 either way.
@@ -85,6 +74,18 @@ type Config struct {
 	// Keyframes reads a remuxed item's keyframes; nil runs the ffprobe on
 	// PATH.
 	Keyframes transcode.KeyframeReader
+	// RelayAllowLAN is the owner's relay-allow-lan: relay fetches may reach
+	// the home network.
+	RelayAllowLAN bool
+	// Logger takes the relay's lines, which name session and source ids
+	// only; nil discards them.
+	Logger *log.Logger
+	// WebOrigins is the web_origins list of the last poll answer, read per
+	// request, so it must be safe for concurrent use. Nil means none.
+	WebOrigins func() []string
+	// CORSOrigins are the owner's WATCHOOLS_WORKER_CORS_ORIGINS, allowed
+	// beside WebOrigins.
+	CORSOrigins []string
 }
 
 // Server is the LAN http.Handler:
@@ -95,6 +96,8 @@ type Config struct {
 //	                                that fails verification; 404 {error} for an unindexed folder and path_hash;
 //	                                409 {error} for a stream grant this item or machine cannot play;
 //	                                503 {error: busy} when every transcode slot is taken
+//	                                403 {error: wrong_kind} for a relay grant
+//	DELETE /v1/s/{token}         -> 204, the session ended and its ffmpeg killed; 404 {error} otherwise
 //	GET|HEAD /v1/s/{token}/stream -> the file through http.ServeContent; 404 {error} otherwise
 //	GET|HEAD /v1/s/{token}/subs/{n} -> the n-th sidecar of the session's video as UTF-8 text;
 //	                                404 {error} otherwise
@@ -103,10 +106,13 @@ type Config struct {
 //	GET /v1/s/{token}/{init.mp4,seg/{n}.{ts|m4s},vtt/{i}.vtt}
 //	                             -> the files of that rendition; HEAD on them is 405, since
 //	                                answering it would start ffmpeg
+//	POST /v1/relay/sessions, /v1/r/{token}/... -> the relay's routes (relay.Relay.Mount)
 //
-// Every response, errors and 416 included, carries Cache-Control: no-store.
-// The server writes no log line, so neither a grant nor a token can leak
-// into one. It is safe for concurrent use.
+// Every response, errors and 416 included, carries Cache-Control: no-store
+// and, for an allowed Origin, the CORS headers; OPTIONS is answered 204. The
+// server writes no log line and the relay's name ids only, so neither a
+// grant, a token nor a credential can leak into one. It is safe for
+// concurrent use.
 type Server struct {
 	workerID   string
 	index      *scan.Index
@@ -115,6 +121,8 @@ type Server struct {
 	remoteHost func() string
 	sessions   *sessions
 	transcodes *transcode.Manager
+	relay      *relay.Relay
+	cors       cors
 	mux        *http.ServeMux
 }
 
@@ -139,11 +147,25 @@ func New(config Config) *Server {
 			Keyframes: config.Keyframes,
 			Now:       now,
 		}),
+		cors: cors{
+			web:   config.WebOrigins,
+			extra: config.CORSOrigins,
+		},
 		mux: http.NewServeMux(),
 	}
 
+	s.relay = relay.New(relay.Config{
+		Verifier: config.Verifier,
+		Policy:   relay.Policy{AllowLAN: config.RelayAllowLAN},
+		Now:      now,
+		Logger:   config.Logger,
+		Base:     s.sessionBase,
+	})
+	s.relay.Mount(s.mux)
+
 	s.mux.HandleFunc("GET /v1/ping", s.ping)
 	s.mux.HandleFunc("POST /v1/sessions", s.openSession)
+	s.mux.HandleFunc("DELETE /v1/s/{token}", s.endSession)
 	s.mux.HandleFunc("GET /v1/s/{token}/stream", s.stream)
 	s.mux.HandleFunc("GET /v1/s/{token}/subs/{n}", s.subtitle)
 	s.mux.HandleFunc("GET /v1/s/{token}/speed", s.speed)
@@ -166,16 +188,23 @@ func New(config Config) *Server {
 	return s
 }
 
-// ServeHTTP routes r with the no-store guarantee applied to every answer,
-// the mux's own 404 and 405 included.
+// ServeHTTP routes r with the no-store and CORS guarantees applied to every
+// answer, the mux's own 404 and 405 included.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	s.mux.ServeHTTP(&noStoreWriter{ResponseWriter: w}, r)
+	writer := &noStoreWriter{ResponseWriter: w}
+
+	if s.cors.apply(writer, r) {
+		return
+	}
+
+	s.mux.ServeHTTP(writer, r)
 }
 
 // RevokeAll ends every session (the cloud's revoke command without a jti),
-// killing the ffmpeg of each.
+// killing the ffmpeg of each and dropping every relay credential.
 func (s *Server) RevokeAll() {
 	s.sessions.revokeAll()
+	s.relay.CloseAll()
 }
 
 // Close ends every session and kills every ffmpeg, then refuses stream
@@ -184,11 +213,14 @@ func (s *Server) RevokeAll() {
 func (s *Server) Close() {
 	s.transcodes.Close()
 	s.sessions.revokeAll()
+	s.relay.CloseAll()
 }
 
-// RevokeJTI ends the sessions opened with the grant jti.
+// RevokeJTI ends the sessions, relay sessions included, opened with the
+// grant jti.
 func (s *Server) RevokeJTI(jti string) {
 	s.sessions.revokeJTI(jti)
+	s.relay.RevokeJTI(jti)
 }
 
 func (s *Server) ping(w http.ResponseWriter, _ *http.Request) {
@@ -209,9 +241,15 @@ func (s *Server) openSession(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 2. Verify; this spends the jti, so a replay of the same grant is a 401.
-	claims, err := s.verifier.Verify(raw)
+	// A relay grant opens a relay session only.
+	claims, err := s.verifier.Verify(raw, grant.KindFile, grant.KindStream)
 	if err != nil {
-		writeError(w, http.StatusUnauthorized, grantErrorCode(err))
+		status := http.StatusUnauthorized
+		if errors.Is(err, grant.ErrKind) {
+			status = http.StatusForbidden
+		}
+
+		writeError(w, status, grant.ErrorCode(err))
 
 		return
 	}
@@ -417,14 +455,17 @@ func readGrant(w http.ResponseWriter, r *http.Request) (string, int, string) {
 	return body.Grant, 0, ""
 }
 
-func grantErrorCode(err error) string {
-	for _, known := range grantErrors {
-		if errors.Is(err, known.err) {
-			return known.code
-		}
+// endSession ends a playback session at once: the player is done with it,
+// so its ffmpeg is killed and its transcode slot freed without waiting for
+// the idle sweep.
+func (s *Server) endSession(w http.ResponseWriter, r *http.Request) {
+	if !s.sessions.end(r.PathValue("token"), s.now()) {
+		writeError(w, http.StatusNotFound, "not_found")
+
+		return
 	}
 
-	return "invalid_grant"
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func (s *Server) stream(w http.ResponseWriter, r *http.Request) {

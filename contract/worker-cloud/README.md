@@ -1,4 +1,4 @@
-# Worker contract v1 (protocol 2)
+# Worker contract v1 (protocol 3)
 
 Canonical spec shared by the worker, the backend and the app. The backend keeps copies of the JSON files in
 `backend/tests/Fixtures/worker/`. Each `*.json` file here is one example exchange:
@@ -14,7 +14,7 @@ Base: `{api}/api/v1/worker`. Auth `worker` is the worker token (`Authorization: 
 | --- | --- | --- | --- | --- |
 | `POST /pair/start` | none | `{protocol, name, platform:{os, arch}, version, lan?:[url]}` | 200 `{device_code, user_code "XXXX-XXXX", expires_in 900, interval 5}` | 426 `{error:"protocol_too_old", required_protocol}` when protocol is below `watchools.worker.min_protocol` |
 | `POST /pair/token` | none | `{device_code}` | 200 `{worker_id, token, cloud_keys:[{kid, pub}], server_time, poll_after}` | 400 `{error, interval}` with error one of `authorization_pending`, `slow_down`, `expired_token`, `access_denied` |
-| `POST /poll` | worker | `{protocol, version, endpoints:[{transport:"lan"\|"remote", url}], capability?, listen_port?}` | 200 `{commands:[{id, type, payload}], cloud_keys, server_time, poll_after 10, tunnel?:{token, hostname}, remote_access?:bool}` | 426 as above; 401 when the token is unknown (worker unpaired) |
+| `POST /poll` | worker | `{protocol, version, endpoints:[{transport:"lan"\|"remote", url}], capability?, listen_port?}` | 200 `{commands:[{id, type, payload}], cloud_keys, server_time, poll_after 10, tunnel?:{token, hostname}, remote_access?:bool, web_origins?:[string]}` | 426 as above; 401 when the token is unknown (worker unpaired) |
 | `PUT /tree` | worker | `{roots:[{path, dirs:[string]}]}` (at most 16 roots, 2000 dirs in total) | 204 | 404 or 405 from a cloud that predates it: the worker stops sending the tree for the rest of the process |
 | `POST /commands/{id}/ack` | worker | `{status: done \| failed \| unsupported, detail?}` | 204 | |
 | `POST /index` | worker | `{folder_id, scan_id, items:[{path_hash, rel_path, size, mtime, duration?, container?, video_codec?, audio_codecs?, width?, height?, bitrate?, video_profile?, bit_depth?, video_range?, frame_rate?, audio_streams?, subtitle_streams?}] (at most 500), done}` | 200 `{items:[{path_hash, id, revision}]}` | |
@@ -66,6 +66,10 @@ Notes:
   endpoint, whatever its own tunnel token, `WATCHOOLS_WORKER_REMOTE_URL` or the cloud's `tunnel` say, until a
   poll answers `true`. An answer without the key changes nothing, so a cloud that predates it leaves remote
   access on. The first poll after a start goes out before any answer, under the start-up sources.
+- `/poll` answer key `web_origins` (protocol 3, optional): the web app origins (backend config
+  `watchools.worker.web_origins`, env `WATCHOOLS_WORKER_WEB_ORIGINS`, default `https://watchools.com`) the LAN
+  server answers with CORS headers. Each answer replaces the list; an answer without the key, or `[]`, leaves only
+  the worker's own `WATCHOOLS_WORKER_CORS_ORIGINS` (comma separated, for a walk of a local web build).
 - `/tree` is the directory tree of the worker's roots, for the app's folder browser. Each root is the path as
   configured (POSIX `/...` or Windows `C:\...`); `dirs` are relative to it, `/`-separated on every OS, with no
   empty, `.` or `..` segment and at most 1024 characters each. The worker walks each root breadth first, all roots
@@ -100,6 +104,7 @@ Base: `{api}/api/v1/workers`. Auth `auth:sanctum` with `RequireAppAbility`, non-
 | `PUT /{worker}/folders` | `{paths:[string]}` (1 to 20 absolute paths) | 200 `{data:[folder]}`; queues `set_folders`, and the worker scans the folders it keeps | |
 | `GET /{worker}/items?after=<id>&limit=<1..500, default 200>` | | 200 `{data:[item], next_after}` | |
 | `POST /{worker}/items/{item}/grants` | | 201 `{grant, expires_at, endpoints}` | 404 for a tombstoned item or another user's item |
+| `POST /{worker}/relay-grants` | `{source_id}` | 201 `{grant, expires_at, endpoints}` (`relay-grant.json`), a `kind: "relay"` grant | 404 for another user's, a deleted or an unknown source, or another user's worker; 409 `{code:"worker_outdated"}` below protocol 3; 422 on `source_id` for a source that is not xtream or m3u or has no panel URL |
 
 Shapes:
 
@@ -115,6 +120,12 @@ Shapes:
 - payload JSON: `{v:1, kid, wid, folder, item, path_hash, rev, kind:"file", iat, exp (iat+60), jti (uuid)}`.
   `folder` is the item's folder id (a UUID string, required): a `path_hash` is unique only within its folder, so the
   worker finds the file by both. `rev` is informational for clients; the worker does not compare it.
+- `kind` is `file`, `stream` (adds `play`, the backend's playback decision) or `relay` (protocol 3): payload
+  `{v:1, kid, wid, src, host, kind:"relay", iat, exp (iat+60), jti}`, `src` the source id (UUID) and `host` the
+  canonical host of the stored credential's `base_url` (xtream) or `playlist_url` (m3u): lowercase scheme and host,
+  default port elided, no userinfo or path, e.g. `http://panel.example.test:8080`. `relay-grant.json` carries a
+  signed vector at `response.grant` with its public key at `pub`. A grant of the wrong kind for a route is refused
+  403 `wrong_kind` before its jti is spent.
 - `sig`: Ed25519 detached signature over the ASCII bytes of the first segment (the b64url payload text).
 - `kid`: first 16 hex chars of `sha256(raw 32-byte public key)`.
 - `cloud_keys[].pub`: b64url of the raw 32-byte public key.
@@ -130,7 +141,13 @@ Default listen `:8737`. Every response carries `Cache-Control: no-store`.
 | `GET /` | | 200 `text/html; charset=utf-8` status page: name, version, state (`connecting`, `pairing` or `paired`); the pair code (while pairing) and the roots only for a local request, otherwise a line saying to open the page on the worker's own network. Answered in every state, paired or not | |
 | `GET /v1/pairing` | | 200 `{user_code, name}` while the worker waits for approval and the request is local. Answered in every state | 404 `{error:"not_pairing"}` otherwise (no code yet, paired, or not local) |
 | `GET /v1/ping` | | 200 `{worker_id, protocol, version}` | |
-| `POST /v1/sessions` | `{grant}` | 201 `{session_url, hls_url?, expires_at, subtitles}`, `session_url` = `https://<remote host>/v1/s/<token>/stream` when the request Host (port and case aside) is the remote host, else `http://<request Host>/v1/s/<token>/stream`; no request header (`X-Forwarded-Proto`, `Forwarded`) ever sets the scheme. `hls_url` = `<session base>/v1/s/<token>/master.m3u8`, present only for a `kind: "stream"` grant whose `play.mode` is `remux` or `transcode` (a `direct` stream grant is a file session). `subtitles` is `[{url, language, title}]` (`[]` when none): the sidecars first, `url` = `<session base>/v1/s/<token>/subs/<n>` on the same origin as `session_url`, `language` a lowercase 2 or 3 letter code or null, `title` never empty (the name's title tokens, else the extension in upper case, e.g. `SRT`); then, for an HLS session, each `play.subs` index that is an embedded text subtitle (image subtitles are left out), in grant order, `url` = `<session base>/v1/s/<token>/vtt/<i>.vtt` (`i` its position among them), `language` the stream's tag or null, `title` `VTT` | 401 `{error}` for bad signature, unknown kid, wrong wid, expired (cloud-offset clock, 30 s slack) or reused jti, `malformed_grant` for a missing claim (`folder` included); 404 for a folder and path_hash the worker did not index; 409 `unknown_facts` (no probe facts, no duration, or a hardware encode without a known frame rate), `no_encoder` (no passing encoder for the video codec) or `unplayable` (an audio index that is no audio stream); 503 `busy` when every video transcode slot is taken |
+| `POST /v1/sessions` | `{grant}` | 201 `{session_url, hls_url?, expires_at, subtitles}`, `session_url` = `https://<remote host>/v1/s/<token>/stream` when the request Host (port and case aside) is the remote host, else `http://<request Host>/v1/s/<token>/stream`; no request header (`X-Forwarded-Proto`, `Forwarded`) ever sets the scheme. `hls_url` = `<session base>/v1/s/<token>/master.m3u8`, present only for a `kind: "stream"` grant whose `play.mode` is `remux` or `transcode` (a `direct` stream grant is a file session). `subtitles` is `[{url, language, title}]` (`[]` when none): the sidecars first, `url` = `<session base>/v1/s/<token>/subs/<n>` on the same origin as `session_url`, `language` a lowercase 2 or 3 letter code or null, `title` never empty (the name's title tokens, else the extension in upper case, e.g. `SRT`); then, for an HLS session, each `play.subs` index that is an embedded text subtitle (image subtitles are left out), in grant order, `url` = `<session base>/v1/s/<token>/vtt/<i>.vtt` (`i` its position among them), `language` the stream's tag or null, `title` `VTT` | 401 `{error}` for bad signature, unknown kid, wrong wid, expired (cloud-offset clock, 30 s slack) or reused jti, `malformed_grant` for a missing claim (`folder` included); 404 for a folder and path_hash the worker did not index; 409 `unknown_facts` (no probe facts, no duration, or a hardware encode without a known frame rate), `no_encoder` (no passing encoder for the video codec) or `unplayable` (an audio index that is no audio stream); 503 `busy` when every video transcode slot is taken; 403 `wrong_kind` for a relay grant |
+| `DELETE /v1/s/{token}` | | 204: the session ends at once, its ffmpeg killed and its transcode slot freed | 404 for an unknown, expired or revoked token |
+| `POST /v1/relay/sessions` | `{grant, credential, user_agent}` (`lan-relay-session.json`); `credential` is `{kind:"xtream", base_url, username, password}` or `{kind:"m3u", playlist_url, guide_url?}`, `user_agent` at most 512 characters | 201 `{relay_url}` = `<session base>/v1/r/<token>`, the base chosen as for `session_url`. The credential and user agent live in memory only, for 6 h | 400 `invalid_request`, 413 `request_too_large`; 422 `invalid_credential` for a missing field, a URL that is not http(s) or carries userinfo, or a user agent with a control character (checked before the grant, so its jti is not spent); 401 as for `/v1/sessions`; 403 `wrong_kind` for a file or stream grant; 403 `wrong_host` when the credential's canonical host is not the grant's `host` |
+| `DELETE /v1/r/{token}` | | 204, the relay session and its live stream end | 404 |
+| `GET\|HEAD /v1/r/{token}/api?path=<path and query>` | | xtream session: `player_api.php` or `xmltv.php` (the only paths) from the panel `base_url`, the session's `username` and `password` set in the query, replacing any in `path` | 400 `invalid_path` for another script, a host, a scheme or a fragment; 404 for an m3u session |
+| `GET\|HEAD /v1/r/{token}/playlist`, `/guide` | | m3u session: its `playlist_url` (host bound to the grant) or `guide_url` (any public host) | 404 for an xtream session, or `/guide` without a `guide_url` |
+| `POST\|DELETE /v1/r/{token}/live`, `GET /v1/r/{token}/live/...` | | live streams of the relay session | 501 `not_implemented` until a build serves them |
 | `GET\|HEAD /v1/s/{token}/stream` | | `http.ServeContent` through `os.OpenRoot(folder).Open(rel)`, explicit Content-Type from an extension map, strong ETag; every session, a stream grant's included | 404 unknown or expired token; `Cache-Control: no-store` also on 404 and 416 |
 | `GET\|HEAD /v1/s/{token}/subs/{n}` | | the session video's n-th sidecar through `os.OpenRoot(folder)`, as UTF-8 (a file that is not valid UTF-8 is decoded as UTF-16 by its byte order mark, else Windows-1254); `.srt .ass .ssa` as `text/plain; charset=utf-8`, `.vtt` as `text/vtt; charset=utf-8` | 404 for an unknown, expired or revoked token, an `n` the scan did not record, or a file that is no longer the regular file scanned |
 | `GET\|HEAD /v1/s/{token}/speed?bytes=<n>` | | n random bytes, `application/octet-stream`, `1 <= n <= 10485760` (10 MiB), on every session | 400 `invalid_request` for a missing, non-canonical or out-of-range `n`; 404 unknown, expired or revoked token |
@@ -168,8 +185,30 @@ HLS sessions (worker side):
 - A play that copies the video runs as a remux whatever its `mode` says; AAC with `channels` 0 keeps the source
   stream's channel count (at most 8).
 
+Relay fetches (worker side):
+
+- Every fetch goes through one client: GET or HEAD over http or https only, no proxy, cookie jar, userinfo,
+  `Cookie` or `Authorization`, the session's `user_agent`, at most 3 redirects. Each connection, redirect hops
+  included, is checked at dial time on the resolved address (a `net.Dialer` `Control` hook): loopback, RFC 1918,
+  link-local, CGNAT `100.64/10`, ULA, unspecified, `0/8`, multicast, broadcast and their IPv4-mapped forms are
+  refused 403 `blocked_address`, and a name with any such address is refused whole. The owner's
+  `config set relay-allow-lan true` (`--relay-allow-lan`, `WATCHOOLS_WORKER_RELAY_ALLOW_LAN`) opens loopback,
+  private, link-local, CGNAT and ULA addresses; unspecified, multicast and broadcast stay refused.
+- Each answer is streamed through with its `Content-Type`, capped at 64 MiB and 30 s: 502 `too_large` for a declared
+  length over the cap (a stream that passes it is cut), 504 `upstream_timeout`, 502 `upstream_status` for a non-2xx
+  answer (its body is not forwarded), 502 `too_many_redirects`, 502 `upstream_unreachable`.
+- Relay log lines name the relay session's internal id and the source id only: never the token, a URL, a path, a
+  host or a credential.
+
 The session token never appears in a log line. Before pairing, every route but `GET /` and `GET /v1/pairing`
-answers 503 `{error:"not_paired"}`. No route sends an `Access-Control-*` header.
+answers 503 `{error:"not_paired"}`.
+
+CORS (protocol 3): a request whose `Origin` (case and a trailing slash aside, never `null`) is in the last poll's
+`web_origins` or `WATCHOOLS_WORKER_CORS_ORIGINS` gets `Access-Control-Allow-Origin: <origin>` and
+`Access-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges` on every answer, 206, 416 and errors
+included; every answer carries `Vary: Origin`. `OPTIONS` is answered 204, with `Access-Control-Allow-Methods: GET,
+HEAD, POST, DELETE`, `Access-Control-Allow-Headers: Range, Content-Type` and `Access-Control-Max-Age: 600` for an
+allowed origin's preflight. No credentials mode is allowed; another origin gets no `Access-Control-*` header.
 
 Local request (decides what `GET /` and `GET /v1/pairing` reveal), all of:
 

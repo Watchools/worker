@@ -1,6 +1,7 @@
 package service
 
 import (
+	"io"
 	"reflect"
 	"slices"
 	"strings"
@@ -563,5 +564,89 @@ func TestMissingWindowsToolsLooksOnTheMachinePath(t *testing.T) {
 
 	if got := missingWindowsTools("", exists); !slices.Equal(got, []string{"ffmpeg", "ffprobe"}) {
 		t.Errorf("missingWindowsTools of an empty PATH = %q", got)
+	}
+}
+
+func TestRelayAllowLANIsAnOwnedEnvKeyWrittenOnlyWhenOn(t *testing.T) {
+	settings := sampleSettings()
+	settings.RelayAllowLAN = true
+
+	env := renderEnv(settings, "WATCHOOLS_WORKER_TUNNEL_TOKEN=invented-token\n")
+	if !slices.Contains(strings.Split(env, "\n"), `WATCHOOLS_WORKER_RELAY_ALLOW_LAN="true"`) {
+		t.Fatalf("env lacks the relay-allow-lan line:\n%s", env)
+	}
+
+	got, err := parseEnv(env)
+	if err != nil {
+		t.Fatalf("parseEnv: %v", err)
+	}
+
+	if !reflect.DeepEqual(got, settings) {
+		t.Errorf("parseEnv = %+v, want %+v", got, settings)
+	}
+
+	settings.RelayAllowLAN = false
+
+	if off := renderEnv(settings, env); strings.Contains(off, "RELAY_ALLOW_LAN") {
+		t.Fatalf("turning relay-allow-lan off kept its line:\n%s", off)
+	}
+}
+
+func TestRelayAllowLANRidesTheRunFlagsOfTheAgentAndTheWindowsService(t *testing.T) {
+	settings := sampleSettings()
+	settings.RelayAllowLAN = true
+
+	args := runArgs(settings, "/state")
+	if !slices.Contains(args, "--relay-allow-lan=true") {
+		t.Fatalf("runArgs = %q, want --relay-allow-lan=true", args)
+	}
+
+	got, err := parseRunArgs(args[1:])
+	if err != nil {
+		t.Fatalf("parseRunArgs: %v", err)
+	}
+
+	if !reflect.DeepEqual(got, settings) {
+		t.Errorf("parseRunArgs = %+v, want %+v", got, settings)
+	}
+
+	if extra := extraRunArgs(args); len(extra) != 0 {
+		t.Errorf("extraRunArgs = %q, want the installer's flag owned", extra)
+	}
+
+	settings.RelayAllowLAN = false
+
+	if off := runArgs(settings, "/state"); slices.ContainsFunc(off, func(arg string) bool {
+		return strings.HasPrefix(arg, "--relay-allow-lan")
+	}) {
+		t.Fatalf("runArgs = %q, want no relay-allow-lan flag when off", off)
+	}
+}
+
+func TestABareRelayAllowLANFlagIsOnAndTakesNoValue(t *testing.T) {
+	args := []string{
+		"run",
+		"--relay-allow-lan",
+		"--advertise",
+		"192.168.1.20:8737",
+	}
+
+	got, err := parseRunArgs(args[1:])
+	if err != nil || !got.RelayAllowLAN {
+		t.Fatalf("parseRunArgs = %+v, %v; want relay-allow-lan on", got, err)
+	}
+
+	if extra := extraRunArgs(args); !slices.Equal(extra, []string{"--advertise", "192.168.1.20:8737"}) {
+		t.Fatalf("extraRunArgs = %q, want the owner's --advertise kept whole", extra)
+	}
+}
+
+func TestAnInstallKeepsTheInstalledRelayAllowLAN(t *testing.T) {
+	installed := sampleSettings()
+	installed.RelayAllowLAN = true
+
+	got, _, err := settle(&installed, Settings{}, "", io.Discard)
+	if err != nil || !got.RelayAllowLAN {
+		t.Fatalf("settle = %+v, %v; want relay-allow-lan kept", got, err)
 	}
 }

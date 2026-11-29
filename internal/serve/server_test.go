@@ -54,7 +54,12 @@ type harness struct {
 	now    time.Time
 	jti    int
 	remote string
+	// web is the web_origins list the last poll brought.
+	web []string
 }
+
+// envOrigin is the WATCHOOLS_WORKER_CORS_ORIGINS entry every harness runs with.
+const envOrigin = "http://localhost:5173"
 
 // hardwareH264 is an encoder that passed its test encode.
 var hardwareH264 = capability.Encoder{Name: "h264_videotoolbox", Codec: "h264", HW: true, FPS1080p: 300}
@@ -104,9 +109,13 @@ func newHarnessWith(t *testing.T, encoders ...capability.Encoder) *harness {
 		Capability: capability.Capability{
 			Encoders: h.encoders,
 		},
-		CacheRoot: t.TempDir(),
-		Start:     h.ffmpeg.start,
-		Keyframes: everySixSeconds,
+		CacheRoot:  t.TempDir(),
+		Start:      h.ffmpeg.start,
+		Keyframes:  everySixSeconds,
+		WebOrigins: h.webOrigins,
+		CORSOrigins: []string{
+			envOrigin,
+		},
 	})
 	h.http = httptest.NewServer(h.server)
 	t.Cleanup(h.http.Close)
@@ -127,6 +136,20 @@ func (h *harness) remoteHost() string {
 	defer h.mu.Unlock()
 
 	return h.remote
+}
+
+func (h *harness) webOrigins() []string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	return h.web
+}
+
+func (h *harness) setWebOrigins(origins ...string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	h.web = origins
 }
 
 func (h *harness) setRemoteHost(host string) {
@@ -1697,4 +1720,123 @@ func TestSpeedNeedsALiveSession(t *testing.T) {
 
 	unknown := h.http.URL + "/v1/s/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA/speed?bytes=1"
 	assertStatus(t, h.do(http.MethodGet, unknown, nil), http.StatusNotFound)
+}
+
+func (h *harness) relayClaims() grant.Claims {
+	claims := h.claims(movieRel)
+	claims.Kind = grant.KindRelay
+	claims.Folder, claims.PathHash, claims.Item, claims.Rev = "", "", 0, 0
+	claims.Src = "3b8e1f40-7c2d-4a9e-b5f1-6d0c2e8a4f17"
+	claims.Host = "http://panel.example.test:8080"
+
+	return claims
+}
+
+func (h *harness) postRelay(raw string) *http.Response {
+	h.t.Helper()
+
+	body, err := json.Marshal(map[string]any{
+		"grant": raw,
+		"credential": map[string]string{
+			"kind":     "xtream",
+			"base_url": "http://panel.example.test:8080",
+			"username": "demo",
+			"password": "demo",
+		},
+		"user_agent": "VLC/3.0.20 LibVLC/3.0.20",
+	})
+	if err != nil {
+		h.t.Fatalf("Marshal: %v", err)
+	}
+
+	resp, err := http.Post(h.http.URL+"/v1/relay/sessions", "application/json", bytes.NewReader(body))
+	if err != nil {
+		h.t.Fatalf("POST /v1/relay/sessions: %v", err)
+	}
+
+	h.t.Cleanup(func() { _ = resp.Body.Close() })
+
+	return resp
+}
+
+func TestARelayGrantOpensNoPlaybackSession(t *testing.T) {
+	h := newHarness(t)
+
+	resp := h.postSession(h.sign(h.relayClaims()))
+	assertStatus(t, resp, http.StatusForbidden)
+
+	if code := errorCode(t, resp); code != "wrong_kind" {
+		t.Fatalf("error = %q, want wrong_kind", code)
+	}
+}
+
+func TestTheRelayRoutesAreMountedBehindTheSameGuarantees(t *testing.T) {
+	h := newHarness(t)
+	h.setWebOrigins(webOrigin)
+
+	// 1. A file grant on the relay route is the wrong kind.
+	wrong := h.postRelay(h.sign(h.claims(movieRel)))
+	assertStatus(t, wrong, http.StatusForbidden)
+
+	if code := errorCode(t, wrong); code != "wrong_kind" {
+		t.Fatalf("error = %q, want wrong_kind", code)
+	}
+
+	// 2. A relay grant opens a relay session on the request origin.
+	resp := h.postRelay(h.sign(h.relayClaims()))
+	assertStatus(t, resp, http.StatusCreated)
+
+	var answer struct {
+		RelayURL string `json:"relay_url"`
+	}
+
+	if err := json.NewDecoder(resp.Body).Decode(&answer); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+
+	if !strings.HasPrefix(answer.RelayURL, h.http.URL+"/v1/r/") {
+		t.Fatalf("relay_url = %q, want it on %s", answer.RelayURL, h.http.URL)
+	}
+
+	// 3. The live route is there, CORS and no-store included.
+	live := h.do(http.MethodPost, answer.RelayURL+"/live", map[string]string{"Origin": webOrigin})
+	assertStatus(t, live, http.StatusNotImplemented)
+	assertAllowed(t, live, webOrigin)
+
+	// 4. Revoking every session ends the relay sessions too.
+	h.server.RevokeAll()
+	assertStatus(t, h.do(http.MethodDelete, answer.RelayURL, nil), http.StatusNotFound)
+}
+
+func TestDeleteEndsAPlaybackSessionAndFreesItsTranscodeSlot(t *testing.T) {
+	h := newHarnessWith(t, capability.Encoder{Name: "libx264", Codec: "h264", FPS1080p: 120})
+	h.rescan(movieFacts())
+
+	session := h.openStream(transcodePlay())
+	base := strings.TrimSuffix(session.SessionURL, "/stream")
+	_ = h.getAsync(base + "/seg/0.ts")
+	run := h.ffmpeg.next(t)
+
+	assertStatus(t, h.do(http.MethodDelete, base, nil), http.StatusNoContent)
+
+	if !run.wasKilled() {
+		t.Fatal("DELETE left ffmpeg running")
+	}
+
+	assertStatus(t, h.do(http.MethodGet, base+"/master.m3u8", nil), http.StatusNotFound)
+	assertStatus(t, h.do(http.MethodDelete, base, nil), http.StatusNotFound)
+
+	// The slot is free: the one libx264 transcode can open again.
+	h.openStream(transcodePlay())
+}
+
+func TestDeleteOfAnUnknownOrExpiredPlaybackSessionIs404(t *testing.T) {
+	h := newHarness(t)
+	session := h.openSession(movieRel)
+	base := strings.TrimSuffix(session.SessionURL, "/stream")
+
+	assertStatus(t, h.do(http.MethodDelete, h.http.URL+"/v1/s/unknown", nil), http.StatusNotFound)
+
+	h.advance(sessionCeiling)
+	assertStatus(t, h.do(http.MethodDelete, base, nil), http.StatusNotFound)
 }

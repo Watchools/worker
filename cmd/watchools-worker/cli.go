@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -33,7 +34,7 @@ const (
 	codeWait = 15 * time.Second
 	codePoll = 500 * time.Millisecond
 
-	configKeys = "name, rescan-interval, cloud"
+	configKeys = "name, rescan-interval, cloud, relay-allow-lan"
 )
 
 // errNoTerminal is what ask returns when there is no terminal to ask on.
@@ -807,6 +808,16 @@ var configKeyTable = map[string]configKey{
 			}
 
 			return func(settings *service.Settings) { settings.Cloud = value }, nil
+		},
+	},
+	"relay-allow-lan": {
+		get: func(settings service.Settings) string { return strconv.FormatBool(settings.RelayAllowLAN) },
+		parse: func(value string) (func(*service.Settings), error) {
+			if value != "true" && value != "false" {
+				return nil, errors.New("want true or false")
+			}
+
+			return func(settings *service.Settings) { settings.RelayAllowLAN = value == "true" }, nil
 		},
 	},
 }

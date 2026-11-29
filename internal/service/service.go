@@ -42,6 +42,9 @@ type Settings struct {
 	Name string
 	// RescanInterval is how often every root is rescanned; 0 turns it off.
 	RescanInterval time.Duration
+	// RelayAllowLAN lets relay fetches reach the home network, for an IPTV
+	// provider that lives there.
+	RelayAllowLAN bool
 }
 
 // Status is the installed service as its manager sees it.
@@ -65,8 +68,8 @@ type Service interface {
 	// writes the service with its settings and starts it. A zero field of
 	// want keeps the installed value, else takes the default; a non-empty
 	// Roots replaces the whole list. A zero RescanInterval therefore keeps
-	// the interval: turning rescans off goes through WriteSettings. Notes
-	// and warnings go to log.
+	// the interval, and a false RelayAllowLAN the installed one: turning
+	// either off goes through WriteSettings. Notes and warnings go to log.
 	Install(ctx context.Context, want Settings, log io.Writer) error
 
 	// Uninstall stops and removes the service and its binary; purge also
@@ -405,6 +408,10 @@ func settle(
 
 		if settings.RescanInterval == 0 {
 			settings.RescanInterval = installed.RescanInterval
+		}
+
+		if !settings.RelayAllowLAN {
+			settings.RelayAllowLAN = installed.RelayAllowLAN
 		}
 	}
 

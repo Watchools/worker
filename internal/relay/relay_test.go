@@ -1,0 +1,856 @@
+package relay
+
+import (
+	"bytes"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/watchools/worker/internal/grant"
+	"github.com/watchools/worker/internal/state"
+)
+
+const (
+	workerID = "9d2f6c1e-4b7a-4c55-9e0d-2a8b3f71c6d4"
+	sourceID = "3b8e1f40-7c2d-4a9e-b5f1-6d0c2e8a4f17"
+	panel    = "http://panel.example.test:8080"
+
+	// The login is invented and distinct enough that a log line carrying it
+	// cannot pass unnoticed.
+	username = "relayuser-7f3a"
+	password = "relaypass-91c2"
+	agent    = "VLC/3.0.20 LibVLC/3.0.20"
+)
+
+// upstreamRequest is what the fake provider saw.
+type upstreamRequest struct {
+	host   string
+	path   string
+	query  url.Values
+	header http.Header
+}
+
+type harness struct {
+	t        *testing.T
+	priv     ed25519.PrivateKey
+	kid      string
+	relay    *Relay
+	http     *httptest.Server
+	upstream *httptest.Server
+	net      *fakeNet
+	logs     *bytes.Buffer
+	live     *recordingLive
+
+	mu       sync.Mutex
+	now      time.Time
+	jti      int
+	requests []upstreamRequest
+	// respond, when set, answers the upstream request instead of the default.
+	respond func(w http.ResponseWriter, r *http.Request)
+}
+
+func newHarness(t *testing.T) *harness {
+	t.Helper()
+
+	live := &recordingLive{}
+	h := newHarnessWith(t, live)
+	h.live = live
+
+	return h
+}
+
+// newHarnessWith serves the live routes with live; nil is the relay's own
+// default.
+func newHarnessWith(t *testing.T, live LiveHandler) *harness {
+	t.Helper()
+
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+
+	sum := sha256.Sum256(pub)
+	h := &harness{
+		t:    t,
+		priv: priv,
+		kid:  hex.EncodeToString(sum[:])[:16],
+		logs: &bytes.Buffer{},
+		now:  time.Unix(1795900000, 0),
+	}
+
+	h.upstream = httptest.NewServer(http.HandlerFunc(h.serveUpstream))
+	t.Cleanup(h.upstream.Close)
+
+	h.net = newFakeNet(t, h.upstream, map[string]string{
+		"panel.example.test":   publicIP,
+		"epg.example.test":     publicIP,
+		"private.example.test": "10.0.0.7",
+	})
+
+	keys := []state.CloudKey{
+		{Kid: h.kid, Pub: base64.RawURLEncoding.EncodeToString(pub)},
+	}
+
+	h.relay = New(Config{
+		Verifier: grant.NewVerifier(workerID, func() []state.CloudKey { return keys }, h.clock),
+		Policy:   h.net.policy(false),
+		Now:      h.clock,
+		Logger:   log.New(h.logs, "", 0),
+		Live:     live,
+	})
+
+	mux := http.NewServeMux()
+	h.relay.Mount(mux)
+	h.http = httptest.NewServer(mux)
+	t.Cleanup(h.http.Close)
+	t.Cleanup(h.relay.CloseAll)
+
+	return h
+}
+
+func (h *harness) clock() time.Time {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	return h.now
+}
+
+func (h *harness) advance(d time.Duration) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	h.now = h.now.Add(d)
+}
+
+func (h *harness) serveUpstream(w http.ResponseWriter, r *http.Request) {
+	h.mu.Lock()
+	h.requests = append(h.requests, upstreamRequest{
+		host:   r.Host,
+		path:   r.URL.Path,
+		query:  r.URL.Query(),
+		header: r.Header.Clone(),
+	})
+	respond := h.respond
+	h.mu.Unlock()
+
+	if respond != nil {
+		respond(w, r)
+
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	_, _ = io.WriteString(w, `{"from":"`+r.Host+r.URL.Path+`"}`)
+}
+
+func (h *harness) seen() []upstreamRequest {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	return append([]upstreamRequest{}, h.requests...)
+}
+
+func (h *harness) claims() grant.Claims {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	h.jti++
+
+	return grant.Claims{
+		V:    1,
+		Kid:  h.kid,
+		Wid:  workerID,
+		Src:  sourceID,
+		Host: panel,
+		Kind: grant.KindRelay,
+		IAT:  h.now.Unix(),
+		EXP:  h.now.Unix() + 60,
+		JTI:  fmt.Sprintf("4a7c9e21-5b3d-4f8a-9c6e-%012d", h.jti),
+	}
+}
+
+func (h *harness) sign(claims grant.Claims) string {
+	payload, err := json.Marshal(claims)
+	if err != nil {
+		h.t.Fatalf("Marshal: %v", err)
+	}
+
+	segment := base64.RawURLEncoding.EncodeToString(payload)
+
+	return segment + "." + base64.RawURLEncoding.EncodeToString(ed25519.Sign(h.priv, []byte(segment)))
+}
+
+func xtream() map[string]any {
+	return map[string]any{
+		"kind":     "xtream",
+		"base_url": panel,
+		"username": username,
+		"password": password,
+	}
+}
+
+func m3u(guide string) map[string]any {
+	credential := map[string]any{
+		"kind":         "m3u",
+		"playlist_url": panel + "/get.php?type=m3u_plus&token=list-token-5d1e",
+	}
+
+	if guide != "" {
+		credential["guide_url"] = guide
+	}
+
+	return credential
+}
+
+func (h *harness) post(body any) *http.Response {
+	h.t.Helper()
+
+	raw, err := json.Marshal(body)
+	if err != nil {
+		h.t.Fatalf("Marshal: %v", err)
+	}
+
+	resp, err := http.Post(h.http.URL+"/v1/relay/sessions", "application/json", bytes.NewReader(raw))
+	if err != nil {
+		h.t.Fatalf("POST /v1/relay/sessions: %v", err)
+	}
+
+	h.t.Cleanup(func() { _ = resp.Body.Close() })
+
+	return resp
+}
+
+// open opens a relay session for credential and returns its relay_url.
+func (h *harness) open(credential map[string]any) string {
+	h.t.Helper()
+
+	resp := h.post(map[string]any{
+		"grant":      h.sign(h.claims()),
+		"credential": credential,
+		"user_agent": agent,
+	})
+	assertStatus(h.t, resp, http.StatusCreated)
+
+	var answer struct {
+		RelayURL string `json:"relay_url"`
+	}
+
+	if err := json.NewDecoder(resp.Body).Decode(&answer); err != nil {
+		h.t.Fatalf("decode: %v", err)
+	}
+
+	return answer.RelayURL
+}
+
+func (h *harness) do(method, target string) *http.Response {
+	h.t.Helper()
+
+	req, err := http.NewRequestWithContext(h.t.Context(), method, target, nil)
+	if err != nil {
+		h.t.Fatalf("NewRequest: %v", err)
+	}
+
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		h.t.Fatalf("%s %s: %v", method, target, err)
+	}
+
+	h.t.Cleanup(func() { _ = resp.Body.Close() })
+
+	return resp
+}
+
+func api(relayURL, path string) string {
+	return relayURL + "/api?path=" + url.QueryEscape(path)
+}
+
+func assertStatus(t *testing.T, resp *http.Response, want int) {
+	t.Helper()
+
+	if resp.StatusCode != want {
+		body, _ := io.ReadAll(resp.Body)
+		t.Fatalf("status = %d (%s), want %d", resp.StatusCode, body, want)
+	}
+}
+
+func assertError(t *testing.T, resp *http.Response, status int, code string) {
+	t.Helper()
+
+	assertStatus(t, resp, status)
+
+	var body struct {
+		Error string `json:"error"`
+	}
+
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		t.Fatalf("decode error: %v", err)
+	}
+
+	if body.Error != code {
+		t.Fatalf("error = %q, want %q", body.Error, code)
+	}
+}
+
+func readAll(t *testing.T, resp *http.Response) string {
+	t.Helper()
+
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read body: %v", err)
+	}
+
+	return string(body)
+}
+
+// recordingLive stands in for the live handler and records its calls.
+type recordingLive struct {
+	mu    sync.Mutex
+	calls []string
+}
+
+func (l *recordingLive) record(call string, session *Session) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	l.calls = append(l.calls, call+" "+session.ID())
+}
+
+func (l *recordingLive) Start(w http.ResponseWriter, _ *http.Request, session *Session) {
+	l.record("start", session)
+	w.WriteHeader(http.StatusAccepted)
+}
+
+func (l *recordingLive) Stop(w http.ResponseWriter, _ *http.Request, session *Session) {
+	l.record("stop", session)
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (l *recordingLive) Serve(w http.ResponseWriter, r *http.Request, session *Session) {
+	l.record("serve "+r.PathValue("rest"), session)
+	w.WriteHeader(http.StatusOK)
+}
+
+func (l *recordingLive) End(session *Session) {
+	l.record("end", session)
+}
+
+func (l *recordingLive) recorded() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	return append([]string{}, l.calls...)
+}
+
+func TestARelayGrantOpensASessionOnTheRequestOrigin(t *testing.T) {
+	h := newHarness(t)
+
+	relayURL := h.open(xtream())
+
+	token, ok := strings.CutPrefix(relayURL, h.http.URL+"/v1/r/")
+	if !ok || len(token) != 43 || strings.ContainsAny(token, "/?#") {
+		t.Fatalf("relay_url = %q, want %s/v1/r/<43 char token>", relayURL, h.http.URL)
+	}
+}
+
+func TestAFileOrStreamGrantIsRefusedWithWrongKind(t *testing.T) {
+	h := newHarness(t)
+
+	for _, kind := range []grant.Kind{
+		grant.KindFile,
+		grant.KindStream,
+	} {
+		claims := h.claims()
+		claims.Kind = kind
+		claims.Src, claims.Host = "", ""
+		claims.Folder = "3c0d2b7e-5f6a-4e1d-8c9b-0a1b2c3d4e5f"
+		claims.PathHash = strings.Repeat("ab", 32)
+
+		if kind == grant.KindStream {
+			claims.Play = &grant.Play{
+				Mode:    grant.ModeDirect,
+				Segment: grant.SegmentTS,
+				Video:   grant.PlayVideo{Codec: grant.VideoCopy},
+				Audio:   grant.PlayAudio{Codec: grant.AudioCopy},
+			}
+		}
+
+		resp := h.post(map[string]any{
+			"grant":      h.sign(claims),
+			"credential": xtream(),
+		})
+		assertError(t, resp, http.StatusForbidden, "wrong_kind")
+	}
+}
+
+func TestABadGrantIsA401(t *testing.T) {
+	h := newHarness(t)
+	raw := h.sign(h.claims())
+
+	h.open(map[string]any{
+		"kind":     "xtream",
+		"base_url": panel,
+		"username": username,
+		"password": password,
+	})
+
+	first := h.post(map[string]any{"grant": raw, "credential": xtream()})
+	assertStatus(t, first, http.StatusCreated)
+
+	replayed := h.post(map[string]any{"grant": raw, "credential": xtream()})
+	assertError(t, replayed, http.StatusUnauthorized, "replayed")
+
+	tampered := h.post(map[string]any{"grant": raw[:len(raw)-2] + "AA", "credential": xtream()})
+	assertError(t, tampered, http.StatusUnauthorized, "bad_signature")
+}
+
+func TestACredentialForAnotherHostIsRefused(t *testing.T) {
+	h := newHarness(t)
+
+	for _, base := range []string{
+		"http://other.example.test:8080",
+		"https://panel.example.test:8080",
+		"http://panel.example.test:8081",
+		"http://panel.example.test",
+	} {
+		credential := xtream()
+		credential["base_url"] = base
+
+		resp := h.post(map[string]any{"grant": h.sign(h.claims()), "credential": credential})
+		assertError(t, resp, http.StatusForbidden, "wrong_host")
+	}
+
+	resp := h.post(map[string]any{"grant": h.sign(h.claims()), "credential": m3u("")})
+	assertStatus(t, resp, http.StatusCreated)
+
+	other := m3u("")
+	other["playlist_url"] = "http://lists.example.test/get.php"
+
+	resp = h.post(map[string]any{"grant": h.sign(h.claims()), "credential": other})
+	assertError(t, resp, http.StatusForbidden, "wrong_host")
+
+	if len(h.seen()) != 0 {
+		t.Fatalf("opening sessions fetched upstream: %v", h.seen())
+	}
+}
+
+func TestTheHostCompareIsCanonical(t *testing.T) {
+	h := newHarness(t)
+
+	for _, base := range []string{
+		"HTTP://Panel.Example.Test:8080",
+		"http://panel.example.test:8080/",
+		"http://panel.example.test:8080/c/",
+	} {
+		credential := xtream()
+		credential["base_url"] = base
+
+		resp := h.post(map[string]any{"grant": h.sign(h.claims()), "credential": credential})
+		assertStatus(t, resp, http.StatusCreated)
+	}
+
+	claims := h.claims()
+	claims.Host = "https://panel.example.test"
+
+	credential := xtream()
+	credential["base_url"] = "https://panel.example.test:443"
+
+	resp := h.post(map[string]any{"grant": h.sign(claims), "credential": credential})
+	assertStatus(t, resp, http.StatusCreated)
+}
+
+func TestABadSessionBodyIsRefusedBeforeTheGrantIsSpent(t *testing.T) {
+	h := newHarness(t)
+	raw := h.sign(h.claims())
+
+	without := func(key string) map[string]any {
+		credential := xtream()
+		delete(credential, key)
+
+		return credential
+	}
+
+	userinfo := xtream()
+	userinfo["base_url"] = "http://u:p@panel.example.test:8080"
+
+	notHTTP := xtream()
+	notHTTP["base_url"] = "ftp://panel.example.test:8080"
+
+	badGuide := m3u("file:///etc/passwd")
+
+	cases := map[string]map[string]any{
+		"no credential":   {"grant": raw},
+		"no password":     {"grant": raw, "credential": without("password")},
+		"no username":     {"grant": raw, "credential": without("username")},
+		"no base_url":     {"grant": raw, "credential": without("base_url")},
+		"unknown kind":    {"grant": raw, "credential": map[string]any{"kind": "plex"}},
+		"no playlist_url": {"grant": raw, "credential": map[string]any{"kind": "m3u"}},
+		"userinfo":        {"grant": raw, "credential": userinfo},
+		"ftp":             {"grant": raw, "credential": notHTTP},
+		"guide not http":  {"grant": raw, "credential": badGuide},
+		"agent newline":   {"grant": raw, "credential": xtream(), "user_agent": "VLC\r\nX-Evil: 1"},
+		"agent too long":  {"grant": raw, "credential": xtream(), "user_agent": strings.Repeat("a", 513)},
+	}
+
+	for name, body := range cases {
+		resp := h.post(body)
+		if resp.StatusCode != http.StatusBadRequest && resp.StatusCode != http.StatusUnprocessableEntity {
+			t.Errorf("%s: status = %d, want 400 or 422", name, resp.StatusCode)
+		}
+	}
+
+	resp := h.post(map[string]any{"grant": raw, "credential": xtream()})
+	assertStatus(t, resp, http.StatusCreated)
+}
+
+func TestTheAPIRouteAppendsTheLoginFromMemoryAndNeverLogsIt(t *testing.T) {
+	h := newHarness(t)
+	relayURL := h.open(xtream())
+
+	resp := h.do(http.MethodGet, api(relayURL, "player_api.php?action=get_live_streams&category_id=7"))
+	assertStatus(t, resp, http.StatusOK)
+
+	if body := readAll(t, resp); body != `{"from":"panel.example.test:8080/player_api.php"}` {
+		t.Fatalf("body = %q, want the upstream answer", body)
+	}
+
+	if got := resp.Header.Get("Content-Type"); got != "application/json" {
+		t.Fatalf("Content-Type = %q, want the upstream type", got)
+	}
+
+	seen := h.seen()
+	if len(seen) != 1 {
+		t.Fatalf("upstream saw %d requests, want 1", len(seen))
+	}
+
+	query := seen[0].query
+	if query.Get("username") != username || query.Get("password") != password ||
+		query.Get("action") != "get_live_streams" || query.Get("category_id") != "7" {
+		t.Fatalf("upstream query = %v, want the path query plus the session login", query)
+	}
+
+	if seen[0].header.Get("User-Agent") != agent {
+		t.Fatalf("User-Agent = %q, want the session's", seen[0].header.Get("User-Agent"))
+	}
+
+	for _, name := range []string{
+		"Cookie",
+		"Authorization",
+	} {
+		if seen[0].header.Get(name) != "" {
+			t.Fatalf("upstream got a %s header", name)
+		}
+	}
+
+	xmltv := h.do(http.MethodGet, api(relayURL, "/xmltv.php"))
+	assertStatus(t, xmltv, http.StatusOK)
+
+	logs := h.logs.String()
+	for _, secret := range []string{
+		username,
+		password,
+		"get_live_streams",
+		"player_api",
+		"panel.example.test",
+		strings.TrimPrefix(relayURL, h.http.URL+"/v1/r/"),
+	} {
+		if strings.Contains(logs, secret) {
+			t.Fatalf("logs carry %q:\n%s", secret, logs)
+		}
+	}
+}
+
+func TestALoginInThePathIsReplacedByTheSessions(t *testing.T) {
+	h := newHarness(t)
+	relayURL := h.open(xtream())
+
+	resp := h.do(http.MethodGet, api(relayURL, "player_api.php?username=other&password=other&action=x"))
+	assertStatus(t, resp, http.StatusOK)
+
+	query := h.seen()[0].query
+	if query["username"][0] != username || len(query["username"]) != 1 || len(query["password"]) != 1 ||
+		query.Get("password") != password {
+		t.Fatalf("upstream query = %v, want only the session login", query)
+	}
+}
+
+func TestTheAPIRouteFetchesOnlyThePanelScripts(t *testing.T) {
+	h := newHarness(t)
+	relayURL := h.open(xtream())
+
+	for _, path := range []string{
+		"",
+		"get.php?type=m3u",
+		"../player_api.php",
+		"/c/player_api.php",
+		"//private.example.test/player_api.php",
+		"http://private.example.test/player_api.php",
+		"player_api.php#x",
+		"live/u/p/1.ts",
+	} {
+		resp := h.do(http.MethodGet, api(relayURL, path))
+		assertError(t, resp, http.StatusBadRequest, "invalid_path")
+	}
+
+	if missing := h.do(http.MethodGet, relayURL+"/api"); missing.StatusCode != http.StatusBadRequest {
+		t.Fatalf("no path: status = %d, want 400", missing.StatusCode)
+	}
+
+	if len(h.seen()) != 0 {
+		t.Fatalf("refused paths reached upstream: %v", h.seen())
+	}
+}
+
+func TestAnXtreamBasePathIsKept(t *testing.T) {
+	h := newHarness(t)
+
+	credential := xtream()
+	credential["base_url"] = panel + "/c/"
+	relayURL := h.open(credential)
+
+	resp := h.do(http.MethodGet, api(relayURL, "player_api.php"))
+	assertStatus(t, resp, http.StatusOK)
+
+	if path := h.seen()[0].path; path != "/c/player_api.php" {
+		t.Fatalf("upstream path = %q, want /c/player_api.php", path)
+	}
+}
+
+func TestPlaylistAndGuideFetchTheM3UURLs(t *testing.T) {
+	h := newHarness(t)
+	relayURL := h.open(m3u("http://epg.example.test/guide.xml.gz"))
+
+	playlist := h.do(http.MethodGet, relayURL+"/playlist")
+	assertStatus(t, playlist, http.StatusOK)
+
+	guide := h.do(http.MethodGet, relayURL+"/guide")
+	assertStatus(t, guide, http.StatusOK)
+
+	seen := h.seen()
+	if len(seen) != 2 || seen[0].host != "panel.example.test:8080" || seen[0].path != "/get.php" ||
+		seen[0].query.Get("token") != "list-token-5d1e" || seen[1].host != "epg.example.test" ||
+		seen[1].path != "/guide.xml.gz" {
+		t.Fatalf("upstream saw %+v, want the playlist then the guide", seen)
+	}
+
+	if strings.Contains(h.logs.String(), "list-token-5d1e") {
+		t.Fatalf("logs carry the playlist token:\n%s", h.logs.String())
+	}
+
+	// An Xtream route on an M3U session, and the reverse, are not there.
+	assertError(t, h.do(http.MethodGet, api(relayURL, "player_api.php")), http.StatusNotFound, "not_found")
+
+	xtreamURL := h.open(xtream())
+	assertError(t, h.do(http.MethodGet, xtreamURL+"/playlist"), http.StatusNotFound, "not_found")
+
+	noGuide := h.open(m3u(""))
+	assertError(t, h.do(http.MethodGet, noGuide+"/guide"), http.StatusNotFound, "not_found")
+}
+
+func TestAGuideOnAPrivateHostIsBlocked(t *testing.T) {
+	h := newHarness(t)
+	relayURL := h.open(m3u("http://private.example.test/guide.xml"))
+
+	assertError(t, h.do(http.MethodGet, relayURL+"/guide"), http.StatusForbidden, "blocked_address")
+
+	if len(h.net.dials()) != 0 {
+		t.Fatalf("dialed %v for a private guide host", h.net.dials())
+	}
+}
+
+func TestAnUpstreamErrorIsNamedNotForwarded(t *testing.T) {
+	h := newHarness(t)
+	relayURL := h.open(xtream())
+
+	h.respond = func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "panel says "+username, http.StatusForbidden)
+	}
+
+	resp := h.do(http.MethodGet, api(relayURL, "player_api.php"))
+	assertError(t, resp, http.StatusBadGateway, "upstream_status")
+}
+
+func TestAnUpstreamOverTheCapIsTooLarge(t *testing.T) {
+	h := newHarness(t)
+	h.relay.maxBytes = 1024
+	relayURL := h.open(xtream())
+
+	h.respond = func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Length", "2048")
+		_, _ = w.Write(bytes.Repeat([]byte("x"), 2048))
+	}
+
+	assertError(t, h.do(http.MethodGet, api(relayURL, "player_api.php")), http.StatusBadGateway, "too_large")
+
+	// Without a length the cap cuts the stream: the client never gets a
+	// complete answer.
+	h.respond = func(w http.ResponseWriter, _ *http.Request) {
+		for range 4 {
+			_, _ = w.Write(bytes.Repeat([]byte("x"), 1024))
+			w.(http.Flusher).Flush()
+		}
+	}
+
+	resp := h.do(http.MethodGet, api(relayURL, "player_api.php"))
+	assertStatus(t, resp, http.StatusOK)
+
+	body, err := io.ReadAll(resp.Body)
+	if err == nil || len(body) > 1024 {
+		t.Fatalf("read %d bytes, err %v; want a cut at the 1024 byte cap", len(body), err)
+	}
+}
+
+func TestAnUpstreamWithinTheCapStreamsThrough(t *testing.T) {
+	h := newHarness(t)
+	h.relay.maxBytes = 1024
+	relayURL := h.open(xtream())
+
+	h.respond = func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write(bytes.Repeat([]byte("y"), 1024))
+	}
+
+	resp := h.do(http.MethodGet, api(relayURL, "player_api.php"))
+	assertStatus(t, resp, http.StatusOK)
+
+	if body := readAll(t, resp); len(body) != 1024 {
+		t.Fatalf("read %d bytes, want all 1024", len(body))
+	}
+}
+
+func TestASlowUpstreamHitsTheDeadline(t *testing.T) {
+	h := newHarness(t)
+	h.relay.timeout = 50 * time.Millisecond
+	relayURL := h.open(xtream())
+
+	h.respond = func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+		case <-time.After(5 * time.Second):
+		}
+	}
+
+	assertError(t, h.do(http.MethodGet, api(relayURL, "player_api.php")), http.StatusGatewayTimeout,
+		"upstream_timeout")
+}
+
+func TestDeleteEndsTheSessionAndItsLiveStream(t *testing.T) {
+	h := newHarness(t)
+	relayURL := h.open(xtream())
+
+	assertStatus(t, h.do(http.MethodDelete, relayURL), http.StatusNoContent)
+	assertError(t, h.do(http.MethodGet, api(relayURL, "player_api.php")), http.StatusNotFound, "not_found")
+	assertError(t, h.do(http.MethodDelete, relayURL), http.StatusNotFound, "not_found")
+
+	calls := h.live.recorded()
+	if len(calls) != 1 || !strings.HasPrefix(calls[0], "end ") {
+		t.Fatalf("live calls = %v, want one end", calls)
+	}
+}
+
+func TestASessionLastsSixHours(t *testing.T) {
+	h := newHarness(t)
+	relayURL := h.open(xtream())
+
+	h.advance(6*time.Hour - time.Second)
+	assertStatus(t, h.do(http.MethodGet, api(relayURL, "player_api.php")), http.StatusOK)
+
+	h.advance(time.Second)
+	assertError(t, h.do(http.MethodGet, api(relayURL, "player_api.php")), http.StatusNotFound, "not_found")
+
+	if calls := h.live.recorded(); len(calls) != 1 || !strings.HasPrefix(calls[0], "end ") {
+		t.Fatalf("live calls = %v, want one end for the expired session", calls)
+	}
+}
+
+func TestTheLiveRoutesReachTheLiveHandler(t *testing.T) {
+	h := newHarness(t)
+	relayURL := h.open(xtream())
+
+	assertStatus(t, h.do(http.MethodPost, relayURL+"/live"), http.StatusAccepted)
+	assertStatus(t, h.do(http.MethodGet, relayURL+"/live/3/seg/7.ts"), http.StatusOK)
+	assertStatus(t, h.do(http.MethodDelete, relayURL+"/live"), http.StatusNoContent)
+
+	calls := h.live.recorded()
+	if len(calls) != 3 || !strings.HasPrefix(calls[0], "start ") || !strings.HasPrefix(calls[1], "serve 3/seg/7.ts ") ||
+		!strings.HasPrefix(calls[2], "stop ") {
+		t.Fatalf("live calls = %v, want start, serve 3/seg/7.ts, stop", calls)
+	}
+
+	assertError(t, h.do(http.MethodPost, h.http.URL+"/v1/r/unknown/live"), http.StatusNotFound, "not_found")
+}
+
+func TestWithoutALiveHandlerTheLiveRoutesAreNotImplemented(t *testing.T) {
+	h := newHarnessWith(t, nil)
+	relayURL := h.open(xtream())
+
+	assertError(t, h.do(http.MethodPost, relayURL+"/live"), http.StatusNotImplemented, "not_implemented")
+	assertError(t, h.do(http.MethodDelete, relayURL+"/live"), http.StatusNotImplemented, "not_implemented")
+	assertError(t, h.do(http.MethodGet, relayURL+"/live/0/master.m3u8"), http.StatusNotImplemented,
+		"not_implemented")
+}
+
+func TestRevokeEndsTheSessionsOfAGrantOrAll(t *testing.T) {
+	h := newHarness(t)
+	first := h.claims()
+	second := h.claims()
+
+	open := func(claims grant.Claims) string {
+		resp := h.post(map[string]any{"grant": h.sign(claims), "credential": xtream()})
+		assertStatus(t, resp, http.StatusCreated)
+
+		var answer struct {
+			RelayURL string `json:"relay_url"`
+		}
+
+		_ = json.NewDecoder(resp.Body).Decode(&answer)
+
+		return answer.RelayURL
+	}
+
+	firstURL := open(first)
+	secondURL := open(second)
+
+	h.relay.RevokeJTI(first.JTI)
+	assertError(t, h.do(http.MethodGet, api(firstURL, "player_api.php")), http.StatusNotFound, "not_found")
+	assertStatus(t, h.do(http.MethodGet, api(secondURL, "player_api.php")), http.StatusOK)
+
+	h.relay.CloseAll()
+	assertError(t, h.do(http.MethodGet, api(secondURL, "player_api.php")), http.StatusNotFound, "not_found")
+
+	if calls := h.live.recorded(); len(calls) != 2 {
+		t.Fatalf("live calls = %v, want an end per session", calls)
+	}
+}
+
+func TestACredentialNeverPrintsItsSecrets(t *testing.T) {
+	credential := Credential{
+		Kind:     SourceXtream,
+		BaseURL:  panel,
+		Username: username,
+		Password: password,
+	}
+
+	for _, format := range []string{
+		"%v",
+		"%+v",
+		"%#v",
+		"%s",
+	} {
+		if printed := fmt.Sprintf(format, credential); strings.Contains(printed, password) ||
+			strings.Contains(printed, username) {
+			t.Fatalf("%s prints %q", format, printed)
+		}
+	}
+}

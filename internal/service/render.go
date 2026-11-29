@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -42,10 +43,16 @@ const (
 	windowsAccount     = `NT SERVICE\` + windowsServiceName
 	windowsDirName     = "Watchools Worker"
 
-	envCloud  = "WATCHOOLS_CLOUD"
-	envRoots  = "WATCHOOLS_WORKER_ROOTS"
-	envName   = "WATCHOOLS_WORKER_NAME"
-	envRescan = "WATCHOOLS_WORKER_RESCAN_INTERVAL"
+	envCloud         = "WATCHOOLS_CLOUD"
+	envRoots         = "WATCHOOLS_WORKER_ROOTS"
+	envName          = "WATCHOOLS_WORKER_NAME"
+	envRescan        = "WATCHOOLS_WORKER_RESCAN_INTERVAL"
+	envRelayAllowLAN = "WATCHOOLS_WORKER_RELAY_ALLOW_LAN"
+
+	// flagRelayAllowLAN is the one boolean run flag the installer owns: it is
+	// written --relay-allow-lan=true, and a bare --relay-allow-lan takes no
+	// value.
+	flagRelayAllowLAN = "--relay-allow-lan"
 
 	// darwinLinkDir is where the macOS install links the binary, so a shell
 	// finds it on its default PATH.
@@ -62,14 +69,16 @@ const (
 	sidAdministrators = "S-1-5-32-544"
 )
 
-// ownedRunFlags are the run flags the installer writes, each with a value;
-// every other argument of an installed agent is the owner's and is kept.
+// ownedRunFlags are the run flags the installer writes, each with a value
+// but flagRelayAllowLAN; every other argument of an installed agent is the
+// owner's and is kept.
 var ownedRunFlags = []string{
 	"--cloud",
 	"--root",
 	"--name",
 	"--rescan-interval",
 	"--state",
+	flagRelayAllowLAN,
 }
 
 // windowsTools are the converters an install warns about when the service's
@@ -93,6 +102,7 @@ var ownedEnvKeys = []string{
 	envRoots,
 	envName,
 	envRescan,
+	envRelayAllowLAN,
 }
 
 // validate refuses settings the worker could not run with.
@@ -138,12 +148,20 @@ func runArgs(s Settings, stateDir string) []string {
 		args = append(args, "--name", s.Name)
 	}
 
-	return append(args, "--rescan-interval", s.RescanInterval.String())
+	args = append(args, "--rescan-interval", s.RescanInterval.String())
+
+	// A Go bool flag takes its value only in the = form.
+	if s.RelayAllowLAN {
+		args = append(args, flagRelayAllowLAN+"=true")
+	}
+
+	return args
 }
 
 // parseRunArgs reads Settings back from runArgs output, a flag given as
-// --flag value or --flag=value; a missing --rescan-interval (an install.sh
-// agent) is the default, other flags are ignored.
+// --flag value or --flag=value (a bare --relay-allow-lan is true); a missing
+// --rescan-interval (an install.sh agent) is the default, other flags are
+// ignored.
 func parseRunArgs(args []string) (Settings, error) {
 	settings := Settings{
 		Cloud:          DefaultCloud,
@@ -155,6 +173,15 @@ func parseRunArgs(args []string) (Settings, error) {
 
 		switch flag {
 		case "--cloud", "--root", "--name", "--rescan-interval", "--state", "--admin":
+		case flagRelayAllowLAN:
+			allow, err := parseBoolFlag(value, inline)
+			if err != nil {
+				return Settings{}, err
+			}
+
+			settings.RelayAllowLAN = allow
+
+			continue
 		default:
 			continue
 		}
@@ -188,6 +215,20 @@ func parseRunArgs(args []string) (Settings, error) {
 	return settings, nil
 }
 
+// parseBoolFlag reads a boolean run flag: bare is true, else its = value.
+func parseBoolFlag(value string, inline bool) (bool, error) {
+	if !inline {
+		return true, nil
+	}
+
+	allow, err := strconv.ParseBool(value)
+	if err != nil {
+		return false, fmt.Errorf("%s: %w", flagRelayAllowLAN, err)
+	}
+
+	return allow, nil
+}
+
 // extraRunArgs are the arguments of an installed run command the installer
 // does not own, in their order: a flag the owner added by hand (--remote-url,
 // --advertise, --admin) comes with its value.
@@ -201,7 +242,7 @@ func extraRunArgs(args []string) []string {
 
 		flag, _, inline := strings.Cut(args[i], "=")
 		if slices.Contains(ownedRunFlags, flag) {
-			if !inline {
+			if !inline && flag != flagRelayAllowLAN {
 				i++
 			}
 
@@ -278,8 +319,8 @@ func checkLinuxRoot(root string) error {
 	return nil
 }
 
-// renderEnv is the env file: the four keys the installer owns, then every
-// other line of existing as it was.
+// renderEnv is the env file: the keys the installer owns (relay-allow-lan
+// only when on), then every other line of existing as it was.
 func renderEnv(s Settings, existing string) string {
 	var env strings.Builder
 
@@ -287,6 +328,10 @@ func renderEnv(s Settings, existing string) string {
 	fmt.Fprintf(&env, "%s=%s\n", envRoots, envQuote(strings.Join(s.Roots, ":")))
 	fmt.Fprintf(&env, "%s=%s\n", envName, envQuote(s.Name))
 	fmt.Fprintf(&env, "%s=%s\n", envRescan, envQuote(s.RescanInterval.String()))
+
+	if s.RelayAllowLAN {
+		fmt.Fprintf(&env, "%s=%s\n", envRelayAllowLAN, envQuote("true"))
+	}
 
 	for _, line := range foreignEnvLines(existing) {
 		env.WriteString(line + "\n")
@@ -378,6 +423,17 @@ func parseEnv(text string) (Settings, error) {
 			}
 
 			settings.RescanInterval = interval
+		case envRelayAllowLAN:
+			if value == "" {
+				continue
+			}
+
+			allow, err := strconv.ParseBool(value)
+			if err != nil {
+				return Settings{}, fmt.Errorf("%s: %w", envRelayAllowLAN, err)
+			}
+
+			settings.RelayAllowLAN = allow
 		}
 	}
 

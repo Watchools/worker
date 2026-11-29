@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -545,6 +546,7 @@ func TestConfigGetPrintsTheInstalledValue(t *testing.T) {
 		"name":            "Attic\n",
 		"rescan-interval": "30m0s\n",
 		"cloud":           "https://cloud.example/api/v1\n",
+		"relay-allow-lan": "false\n",
 	}
 
 	for key, want := range cases {
@@ -572,6 +574,10 @@ func TestConfigSetRewritesOnlyThatKey(t *testing.T) {
 		"cloud": {"http://127.0.0.1:8191/api/v1", service.Settings{
 			Cloud: "http://127.0.0.1:8191/api/v1", Roots: []string{"/media/a"}, Name: "Attic", RescanInterval: 30 * time.Minute,
 		}},
+		"relay-allow-lan": {"true", service.Settings{
+			Cloud: "https://cloud.example/api/v1", Roots: []string{"/media/a"}, Name: "Attic", RescanInterval: 30 * time.Minute,
+			RelayAllowLAN: true,
+		}},
 	}
 
 	for key, tc := range cases {
@@ -586,6 +592,59 @@ func TestConfigSetRewritesOnlyThatKey(t *testing.T) {
 	}
 }
 
+func TestTheRelayAllowLANEnvIsTheRunFlagDefault(t *testing.T) {
+	cases := map[string]bool{
+		"":      false,
+		"true":  true,
+		"false": false,
+	}
+
+	for value, want := range cases {
+		t.Setenv(relayAllowLANEnv, value)
+
+		got, err := boolEnv(relayAllowLANEnv)
+		if err != nil || got != want {
+			t.Fatalf("boolEnv(%q) = %t, %v; want %t", value, got, err, want)
+		}
+	}
+
+	t.Setenv(relayAllowLANEnv, "maybe")
+
+	if _, err := boolEnv(relayAllowLANEnv); err == nil {
+		t.Fatal("boolEnv(maybe) = nil error, want one")
+	}
+}
+
+func TestTheCORSOriginsEnvIsACommaList(t *testing.T) {
+	t.Setenv(corsOriginsEnv, " http://localhost:5173, ,https://staging.example.test ")
+
+	want := []string{
+		"http://localhost:5173",
+		"https://staging.example.test",
+	}
+
+	if got := listEnv(corsOriginsEnv); !slices.Equal(got, want) {
+		t.Fatalf("listEnv = %q, want %q", got, want)
+	}
+
+	t.Setenv(corsOriginsEnv, "")
+
+	if got := listEnv(corsOriginsEnv); len(got) != 0 {
+		t.Fatalf("listEnv of an empty variable = %q, want none", got)
+	}
+}
+
+func TestConfigSetRelayAllowLANFalseTurnsItOff(t *testing.T) {
+	h := newHarness()
+	h.svc.settings.RelayAllowLAN = true
+
+	h.assertExit(t, h.run("config", "set", "relay-allow-lan", "false"), exitOK)
+
+	if h.svc.written.RelayAllowLAN {
+		t.Fatalf("written = %+v, want relay-allow-lan off", h.svc.written)
+	}
+}
+
 func TestConfigRejectsBadInput(t *testing.T) {
 	cases := [][]string{
 		{"config"},
@@ -597,6 +656,8 @@ func TestConfigRejectsBadInput(t *testing.T) {
 		{"config", "set", "rescan-interval", "soon"},
 		{"config", "set", "rescan-interval", "-5m"},
 		{"config", "set", "cloud", "not a url"},
+		{"config", "set", "relay-allow-lan", "yes"},
+		{"config", "set", "relay-allow-lan", "1"},
 	}
 
 	for _, args := range cases {

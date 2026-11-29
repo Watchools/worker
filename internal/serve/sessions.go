@@ -118,6 +118,25 @@ func (s *sessions) find(token string, now time.Time) (session, bool) {
 	return found, true
 }
 
+// end drops the live session for token and closes its rendition; false for
+// an unknown or expired token, which is dropped too.
+func (s *sessions) end(token string, now time.Time) bool {
+	s.mu.Lock()
+	found, ok := s.byToken[token]
+	delete(s.byToken, token)
+	s.mu.Unlock()
+
+	if !ok {
+		return false
+	}
+
+	closeRenditions([]session{
+		found,
+	})
+
+	return now.Before(found.expires)
+}
+
 func (s *sessions) revokeAll() {
 	s.mu.Lock()
 	dropped := slices.Collect(maps.Values(s.byToken))

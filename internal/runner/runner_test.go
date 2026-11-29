@@ -157,6 +157,8 @@ type fakeCloud struct {
 	tunnel map[string]string
 	// remoteAccess, when set, is the remote_access every poll answer carries.
 	remoteAccess *bool
+	// webOrigins, when set, is the web_origins every poll answer carries.
+	webOrigins []string
 	// trees records each PUT /tree body; treeStatus answers it (0 is 204).
 	trees      []map[string]any
 	treeStatus int
@@ -317,6 +319,10 @@ func (f *fakeCloud) poll(w http.ResponseWriter, r *http.Request, body map[string
 
 	if f.remoteAccess != nil {
 		answer["remote_access"] = *f.remoteAccess
+	}
+
+	if f.webOrigins != nil {
+		answer["web_origins"] = f.webOrigins
 	}
 
 	encoded, _ := json.Marshal(answer)
@@ -779,6 +785,59 @@ func TestAPathOutsideTheRootsIsRefusedBeforeAnyFilesystemCall(t *testing.T) {
 	// 3. A path inside a root does go to the filesystem.
 	if _, err := resolveInside(root, []string{root}); err != nil || len(touched) == 0 {
 		t.Fatalf("resolveInside(root) err = %v, calls %q; want it resolved through the filesystem", err, touched)
+	}
+}
+
+// originAllowed asks the LAN server for /v1/ping from origin and returns the
+// Access-Control-Allow-Origin it answered.
+func (h *harness) originAllowed(origin string) string {
+	h.t.Helper()
+
+	req, err := http.NewRequestWithContext(h.t.Context(), http.MethodGet,
+		fmt.Sprintf("http://127.0.0.1:%d/v1/ping", h.port), nil)
+	if err != nil {
+		h.t.Fatalf("NewRequest: %v", err)
+	}
+
+	req.Header.Set("Origin", origin)
+
+	response, err := http.DefaultClient.Do(req)
+	if err != nil {
+		h.t.Fatalf("ping: %v", err)
+	}
+	defer response.Body.Close()
+
+	return response.Header.Get("Access-Control-Allow-Origin")
+}
+
+func TestThePollsWebOriginsAndTheEnvOriginsReachTheLANServer(t *testing.T) {
+	h := newHarness(t, t.TempDir())
+	h.config.CORSOrigins = []string{
+		"http://localhost:5173",
+	}
+	h.cloud.webOrigins = []string{
+		"https://watchools.com",
+	}
+
+	stop := h.start()
+	h.cloud.waitFor(func(f *fakeCloud) bool {
+		return len(f.polls) >= 2
+	})
+
+	if got := h.originAllowed("https://watchools.com"); got != "https://watchools.com" {
+		t.Errorf("poll origin: Access-Control-Allow-Origin = %q", got)
+	}
+
+	if got := h.originAllowed("http://localhost:5173"); got != "http://localhost:5173" {
+		t.Errorf("env origin: Access-Control-Allow-Origin = %q", got)
+	}
+
+	if got := h.originAllowed("https://evil.example"); got != "" {
+		t.Errorf("other origin: Access-Control-Allow-Origin = %q, want none", got)
+	}
+
+	if err := stop(); err != nil {
+		t.Fatalf("Run: %v", err)
 	}
 }
 
