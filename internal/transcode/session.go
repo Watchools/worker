@@ -805,11 +805,14 @@ func (s *Session) segmentStep(n int, mine **run) (*os.File, bool, error) {
 		return nil, false, ErrEnded
 	}
 
-	// 1. On disk and complete.
+	// 1. On disk and complete. One listing serves every check of this step:
+	// ffmpeg writes while it runs, so a second read could see n+1 appear
+	// after the first missed it and put n behind the frontier.
 	current := s.run
 	writing := current.live() && n >= current.start
+	onDisk := s.segments()
 
-	if s.exists(s.segmentName(n)) && (!writing || s.exists(s.segmentName(n+1))) {
+	if slices.Contains(onDisk, n) && (!writing || slices.Contains(onDisk, n+1)) {
 		file, err := s.openFile(s.segmentName(n))
 
 		return file, false, err
@@ -818,7 +821,7 @@ func (s *Session) segmentStep(n int, mine **run) (*os.File, bool, error) {
 	// 2. The encoder is writing n or is on its way to it. Below its frontier
 	// a missing n was trimmed and will not come back by waiting.
 	if writing {
-		if frontier := s.frontier(current); n >= frontier && n <= frontier+aheadLimit {
+		if frontier := frontierOf(current, onDisk); n >= frontier && n <= frontier+aheadLimit {
 			return nil, true, nil
 		}
 	}
@@ -1199,9 +1202,14 @@ func (s *Session) shed() int64 {
 
 // frontier is the highest segment r has on disk, r.start-1 when none.
 func (s *Session) frontier(r *run) int {
+	return frontierOf(r, s.segments())
+}
+
+// frontierOf is the highest of onDisk that r wrote, r.start-1 when none.
+func frontierOf(r *run, onDisk []int) int {
 	highest := r.start - 1
 
-	for _, n := range s.segments() {
+	for _, n := range onDisk {
 		if n >= r.start {
 			highest = max(highest, n)
 		}
