@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -412,5 +413,138 @@ func TestVerifyAcceptsTheGrantSignedByPHPSodium(t *testing.T) {
 
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("claims = %+v, want %+v", got, want)
+	}
+}
+
+func relayClaims(k testKey) Claims {
+	return Claims{
+		V:    1,
+		Kid:  k.kid,
+		Wid:  workerID,
+		Src:  "3b8e1f40-7c2d-4a9e-b5f1-6d0c2e8a4f17",
+		Host: "http://panel.example.test:8080",
+		Kind: KindRelay,
+		IAT:  issuedAt.Unix(),
+		EXP:  issuedAt.Unix() + 60,
+		JTI:  "4a7c9e21-5b3d-4f8a-9c6e-1d2b3f4a5e60",
+	}
+}
+
+func TestVerifyAcceptsARelayGrantWithItsSourceAndHost(t *testing.T) {
+	key := newTestKey(t)
+	now := issuedAt
+	claims := relayClaims(key)
+
+	got, err := newVerifier(&now, key.cloudKey()).Verify(sign(t, key, claims), KindRelay)
+	if err != nil {
+		t.Fatalf("Verify: %v", err)
+	}
+
+	if got != claims {
+		t.Fatalf("claims = %+v, want %+v", got, claims)
+	}
+}
+
+func TestVerifyRejectsARelayGrantWithoutItsClaims(t *testing.T) {
+	key := newTestKey(t)
+	now := issuedAt
+
+	cases := map[string]func(*Claims){
+		"no src":  func(c *Claims) { c.Src = "" },
+		"no host": func(c *Claims) { c.Host = "" },
+		"a play":  func(c *Claims) { c.Play = &Play{Mode: ModeDirect} },
+	}
+
+	for name, edit := range cases {
+		t.Run(name, func(t *testing.T) {
+			claims := relayClaims(key)
+			edit(&claims)
+
+			_, err := newVerifier(&now, key.cloudKey()).Verify(sign(t, key, claims), KindRelay)
+			if !errors.Is(err, ErrMalformed) {
+				t.Fatalf("err = %v, want ErrMalformed", err)
+			}
+		})
+	}
+}
+
+func TestVerifyRefusesAKindTheCallerDoesNotAcceptWithoutSpendingTheJTI(t *testing.T) {
+	key := newTestKey(t)
+	now := issuedAt
+	verifier := newVerifier(&now, key.cloudKey())
+	relay := sign(t, key, relayClaims(key))
+
+	if _, err := verifier.Verify(relay, KindFile, KindStream); !errors.Is(err, ErrKind) {
+		t.Fatalf("relay grant for a file session: err = %v, want ErrKind", err)
+	}
+
+	if _, err := verifier.Verify(sign(t, key, validClaims(key)), KindRelay); !errors.Is(err, ErrKind) {
+		t.Fatalf("file grant for a relay session: err = %v, want ErrKind", err)
+	}
+
+	if _, err := verifier.Verify(relay, KindRelay); err != nil {
+		t.Fatalf("a refused kind must not burn the jti: %v", err)
+	}
+}
+
+func TestErrorCodeNamesEveryTypedFailure(t *testing.T) {
+	cases := map[error]string{
+		ErrSignature:  "bad_signature",
+		ErrUnknownKey: "unknown_key",
+		ErrWorker:     "wrong_worker",
+		ErrExpired:    "expired",
+		ErrReplay:     "replayed",
+		ErrMalformed:  "malformed_grant",
+		ErrKind:       "wrong_kind",
+	}
+
+	for err, want := range cases {
+		if got := ErrorCode(fmt.Errorf("wrapped: %w", err)); got != want {
+			t.Errorf("ErrorCode(%v) = %q, want %q", err, got, want)
+		}
+	}
+}
+
+// TestVerifyAcceptsTheRelayGrantSignedByPHPSodium pins the relay grant
+// across languages: the backend's answer carries it at response.grant.
+func TestVerifyAcceptsTheRelayGrantSignedByPHPSodium(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "contract", "worker-cloud", "relay-grant.json"))
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+
+	var vector struct {
+		Pub         string `json:"pub"`
+		Kid         string `json:"kid"`
+		PayloadJSON string `json:"payload_json"`
+		Response    struct {
+			Grant string `json:"grant"`
+		} `json:"response"`
+	}
+
+	if err := json.Unmarshal(raw, &vector); err != nil {
+		t.Fatalf("Unmarshal: %v", err)
+	}
+
+	segment, _, _ := strings.Cut(vector.Response.Grant, ".")
+	if string(mustDecode(t, segment)) != vector.PayloadJSON {
+		t.Fatal("grant payload segment does not encode payload_json")
+	}
+
+	now := time.Unix(1795900000, 0)
+	verifier := NewVerifier(
+		workerID,
+		func() []state.CloudKey { return []state.CloudKey{{Kid: vector.Kid, Pub: vector.Pub}} },
+		func() time.Time { return now },
+	)
+
+	got, err := verifier.Verify(vector.Response.Grant, KindRelay)
+	if err != nil {
+		t.Fatalf("Verify: %v", err)
+	}
+
+	if got.Kind != KindRelay || got.Src != "3b8e1f40-7c2d-4a9e-b5f1-6d0c2e8a4f17" ||
+		got.Host != "http://panel.example.test:8080" || got.Wid != workerID {
+		t.Fatalf("claims = %+v, want the relay claims of the vector", got)
 	}
 }

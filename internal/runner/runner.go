@@ -24,6 +24,7 @@ import (
 	"github.com/watchools/worker/internal/capability"
 	"github.com/watchools/worker/internal/cloud"
 	"github.com/watchools/worker/internal/grant"
+	"github.com/watchools/worker/internal/relay"
 	"github.com/watchools/worker/internal/scan"
 	"github.com/watchools/worker/internal/serve"
 	"github.com/watchools/worker/internal/state"
@@ -75,9 +76,15 @@ type Config struct {
 	RescanInterval time.Duration
 	// Admin is the admin socket path (a named pipe name on Windows); empty
 	// serves none. It is never a TCP address.
-	Admin  string
-	Prober scan.Prober
-	Logger *log.Logger
+	Admin string
+	// RelayAllowLAN is the owner's relay-allow-lan: relay fetches may reach
+	// loopback, private, link-local, CGNAT and ULA addresses.
+	RelayAllowLAN bool
+	// CORSOrigins are the owner's WATCHOOLS_WORKER_CORS_ORIGINS, allowed
+	// beside the web_origins each poll brings.
+	CORSOrigins []string
+	Prober      scan.Prober
+	Logger      *log.Logger
 
 	// Wait sleeps d or until ctx ends, returning ctx's error then. Nil
 	// sleeps for real; tests record the cadence instead of living it.
@@ -132,6 +139,9 @@ type Runner struct {
 	// remoteOff is the cloud's remote_access false, kept until a poll says
 	// true; it overrides every remote source.
 	remoteOff bool
+	// webOrigins is the web_origins of the last poll answer, read by the LAN
+	// server goroutines.
+	webOrigins atomic.Pointer[[]string]
 
 	// treeHash is the hash of the tree this pairing last uploaded, written
 	// by the one tree goroutine; treeOff turns uploads off for the process
@@ -596,14 +606,29 @@ func (r *Runner) activate() {
 	r.scans = map[string][]scan.Item{}
 	r.unsent = map[string]bool{}
 	r.treeHash = [sha256.Size]byte{}
+
+	// The live channels share the transcode cache root, in their own live
+	// subdirectory, emptied here as the transcodes' is by serve.New.
+	live := relay.NewLive(relay.LiveConfig{
+		Policy:    relay.Policy{AllowLAN: r.config.RelayAllowLAN},
+		CacheRoot: cacheRoot(r.config.StateDir),
+		Encoders:  r.capability.Encoders,
+		Logger:    r.log,
+	})
+
 	r.server = serve.New(serve.Config{
-		WorkerID:   r.state.WorkerID,
-		Index:      r.index,
-		Verifier:   grant.NewVerifier(r.state.WorkerID, r.trust.cloudKeys, r.trust.now),
-		Now:        r.trust.now,
-		RemoteHost: r.currentRemoteHost,
-		Capability: r.capability,
-		CacheRoot:  cacheRoot(r.config.StateDir),
+		WorkerID:      r.state.WorkerID,
+		Index:         r.index,
+		Verifier:      grant.NewVerifier(r.state.WorkerID, r.trust.cloudKeys, r.trust.now),
+		Now:           r.trust.now,
+		RemoteHost:    r.currentRemoteHost,
+		Capability:    r.capability,
+		CacheRoot:     cacheRoot(r.config.StateDir),
+		RelayAllowLAN: r.config.RelayAllowLAN,
+		Live:          live,
+		Logger:        r.log,
+		WebOrigins:    r.currentWebOrigins,
+		CORSOrigins:   r.config.CORSOrigins,
 	})
 	r.lan.current.Store(r.server)
 	r.status.paired()
@@ -686,6 +711,16 @@ func (r *Runner) syncRemote(token, host string) {
 	})
 }
 
+// currentWebOrigins is the last poll's web_origins for the LAN server
+// goroutines; nil before the first poll answer.
+func (r *Runner) currentWebOrigins() []string {
+	if origins := r.webOrigins.Load(); origins != nil {
+		return *origins
+	}
+
+	return nil
+}
+
 // currentRemoteHost is the remote host for the LAN server goroutines.
 func (r *Runner) currentRemoteHost() string {
 	if remote := r.remote.Load(); remote != nil {
@@ -762,6 +797,7 @@ func (r *Runner) poll(ctx context.Context) error {
 		r.applyPoll(response)
 		r.applyRemoteAccess(response.RemoteAccess)
 		r.syncRemote(r.pickRemote(response.Tunnel))
+		r.webOrigins.Store(&response.WebOrigins)
 
 		if err := r.runCommands(ctx, response.Commands); err != nil {
 			return err

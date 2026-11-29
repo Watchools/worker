@@ -1,5 +1,6 @@
 // Package grant verifies the short-lived grants the cloud signs so the app
-// can open one indexed file on this worker.
+// can open one indexed file, or one relay session to an IPTV source, on this
+// worker.
 package grant
 
 import (
@@ -8,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -16,7 +18,7 @@ import (
 )
 
 // Typed verification failures. Every error Verify returns wraps exactly one
-// of them; the LAN server answers each with 401.
+// of them; the LAN server answers ErrKind with 403 and every other with 401.
 var (
 	ErrMalformed  = errors.New("grant: malformed")
 	ErrSignature  = errors.New("grant: bad signature")
@@ -24,7 +26,36 @@ var (
 	ErrWorker     = errors.New("grant: wrong worker")
 	ErrExpired    = errors.New("grant: expired")
 	ErrReplay     = errors.New("grant: jti already used")
+	// ErrKind is a genuine grant of a kind the route does not open.
+	ErrKind = errors.New("grant: wrong kind")
 )
+
+// errorCodes maps each typed failure to the {error} code the LAN server
+// answers it with.
+var errorCodes = []struct {
+	err  error
+	code string
+}{
+	{ErrSignature, "bad_signature"},
+	{ErrUnknownKey, "unknown_key"},
+	{ErrWorker, "wrong_worker"},
+	{ErrExpired, "expired"},
+	{ErrReplay, "replayed"},
+	{ErrMalformed, "malformed_grant"},
+	{ErrKind, "wrong_kind"},
+}
+
+// ErrorCode is the {error} code for a Verify failure, invalid_grant for an
+// error that wraps none of the typed ones.
+func ErrorCode(err error) string {
+	for _, known := range errorCodes {
+		if errors.Is(err, known.err) {
+			return known.code
+		}
+	}
+
+	return "invalid_grant"
+}
 
 // Slack is the clock skew tolerated on both iat and exp.
 const Slack = 30 * time.Second
@@ -40,6 +71,9 @@ const (
 	// KindStream opens the file as the backend's Play says; its claims
 	// always carry a valid Play.
 	KindStream Kind = "stream"
+	// KindRelay opens a relay session to the IPTV source Src, whose
+	// provider lives on Host; its claims carry no folder, item or Play.
+	KindRelay Kind = "relay"
 )
 
 // encoding is RFC 4648 base64url without padding; Strict rejects the
@@ -64,6 +98,11 @@ type Claims struct {
 	IAT int64  `json:"iat"`
 	EXP int64  `json:"exp"`
 	JTI string `json:"jti"`
+	// Src is the source id (a UUID) of a relay grant, empty otherwise.
+	Src string `json:"src,omitempty"`
+	// Host is the canonical provider host of a relay grant
+	// (scheme://host[:port], default port elided), empty otherwise.
+	Host string `json:"host,omitempty"`
 	// Play is the decoded play claim: non-nil exactly when Kind is
 	// KindStream, nil for KindFile.
 	Play *Play `json:"play,omitempty"`
@@ -95,11 +134,12 @@ func NewVerifier(workerID string, keys func() []state.CloudKey, now func() time.
 }
 
 // Verify checks raw (`<b64url payload>.<b64url sig>`) and returns its claims.
-// The signature is checked before any claim is trusted, and the jti is spent
-// only when every other check passed, so a rejected grant never burns the
-// jti of the genuine one. The error wraps one of the Err values and never
-// carries the grant text.
-func (v *Verifier) Verify(raw string) (Claims, error) {
+// kinds are the kinds the caller opens, ErrKind for any other; none accepts
+// every kind. The signature is checked before any claim is trusted, and the
+// jti is spent only when every other check passed, so a rejected grant never
+// burns the jti of the genuine one. The error wraps one of the Err values and
+// never carries the grant text.
+func (v *Verifier) Verify(raw string, kinds ...Kind) (Claims, error) {
 	// 1. Decode both segments; the signature covers the payload text as sent.
 	segment, sig, claims, err := decode(raw)
 	if err != nil {
@@ -121,7 +161,13 @@ func (v *Verifier) Verify(raw string) (Claims, error) {
 		return Claims{}, err
 	}
 
-	// 4. Spend the jti last.
+	// 4. A genuine grant for another route is refused before its jti is spent,
+	// so the app can still take it where it belongs.
+	if len(kinds) > 0 && !slices.Contains(kinds, claims.Kind) {
+		return Claims{}, fmt.Errorf("%w: %q", ErrKind, claims.Kind)
+	}
+
+	// 5. Spend the jti last.
 	if err := v.spend(claims); err != nil {
 		return Claims{}, err
 	}
@@ -174,9 +220,9 @@ func (v *Verifier) checkClaims(claims Claims) error {
 	switch {
 	case claims.V != payloadVersion:
 		return fmt.Errorf("%w: version %d", ErrMalformed, claims.V)
-	case claims.Kind != KindFile && claims.Kind != KindStream:
+	case claims.Kind != KindFile && claims.Kind != KindStream && claims.Kind != KindRelay:
 		return fmt.Errorf("%w: kind %q", ErrMalformed, claims.Kind)
-	case claims.JTI == "" || claims.Folder == "" || claims.PathHash == "" || claims.EXP < claims.IAT:
+	case claims.JTI == "" || !hasTarget(claims) || claims.EXP < claims.IAT:
 		return fmt.Errorf("%w: missing or inconsistent claims", ErrMalformed)
 	case claims.Wid != v.workerID:
 		return ErrWorker
@@ -194,13 +240,23 @@ func (v *Verifier) checkClaims(claims Claims) error {
 	return nil
 }
 
+// hasTarget reports whether claims name what their kind opens: a source and
+// its provider host for a relay grant, a folder and a path_hash otherwise.
+func hasTarget(claims Claims) bool {
+	if claims.Kind == KindRelay {
+		return claims.Src != "" && claims.Host != ""
+	}
+
+	return claims.Folder != "" && claims.PathHash != ""
+}
+
 // checkPlay holds a play claim to its kind: a stream grant needs a valid
-// one, and a file grant must not carry one, so a file session never runs on
-// a decision nobody checked.
+// one, and a file or relay grant must not carry one, so a session never runs
+// on a decision nobody checked.
 func checkPlay(claims Claims) error {
-	if claims.Kind == KindFile {
+	if claims.Kind != KindStream {
 		if claims.Play != nil {
-			return fmt.Errorf("%w: file grant with a play", ErrMalformed)
+			return fmt.Errorf("%w: %s grant with a play", ErrMalformed, claims.Kind)
 		}
 
 		return nil

@@ -185,6 +185,9 @@ type PollResponse struct {
 	// RemoteAccess is the owner's switch for reaching the worker from
 	// outside the home; nil when the cloud predates it.
 	RemoteAccess *bool `json:"remote_access,omitempty"`
+	// WebOrigins are the web app origins (protocol 3) the LAN server answers
+	// with CORS headers; empty when the cloud names none or predates them.
+	WebOrigins []string `json:"web_origins,omitempty"`
 }
 
 // TreeRoot is one root's directories as PUT /tree carries them.

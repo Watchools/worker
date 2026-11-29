@@ -56,7 +56,7 @@ Put overrides in `deploy/docker/.env`: `MEDIA_DIR` (host folder mounted read-onl
 
 When a file needs a video transcode, the worker uses a hardware encoder only if one passes a test encode at startup and runs fast enough for the file; without one it remuxes and converts audio, and falls back to software video at a lower session cap. A remux reads the file's keyframes when playback starts, so its segments match the source exactly; on a very large file on a slow disk that read can take up to two minutes.
 
-- **Docker (Linux host with an Intel or AMD GPU):** pass the render device and join the host's render group. With `docker run` add `--device /dev/dri:/dev/dri --group-add "$(getent group render | cut -d: -f3)"`; in `deploy/docker/compose.yaml` uncomment `devices` and `group_add` and put the group id there. The amd64 image carries the Intel iHD driver (QuickSync and VAAPI) and Mesa's VAAPI drivers; the arm64 image carries Mesa's only.
+- **Docker (Linux host with an Intel or AMD GPU):** pass the render device and join the host's render group. With `docker run` add `--device /dev/dri:/dev/dri --group-add "$(stat -c %g /dev/dri/renderD128)"`; in `deploy/docker/compose.yaml` uncomment `devices` and `group_add` and put the group id there. Take the id from the device, not from `getent group render`: on some hosts the two differ (one Docker server reports 104 for the name while the device belongs to group 993), and a wrong id leaves the render node unreadable. The amd64 image carries the Intel iHD driver (QuickSync and VAAPI) and Mesa's VAAPI drivers; the arm64 image carries Mesa's only.
 - **Linux service:** `install` writes the `render` and `video` groups (those that exist on the host) into the unit as supplementary groups, so `/dev/dri` is readable with no extra step. The host needs its GPU's VA-API driver (`intel-media-va-driver` or `mesa-va-drivers`) and an ffmpeg built with VAAPI.
 - **macOS:** VideoToolbox is built into the system and ffmpeg's `h264_videotoolbox` uses it; there is nothing to configure.
 - **Raspberry Pi and other small boards:** remux and audio conversion only. A video transcode is not offered unless an encoder passes the test.
@@ -105,7 +105,7 @@ The installed binary manages its own service, and the installer puts it on `PATH
 | `pair` | Gets a pair code for Add source > Watchools Server in the app. |
 | `unpair [--yes]` | Deletes the worker from the cloud and forgets the pairing; it waits for `pair`. |
 | `roots list`, `roots add <dir>`, `roots remove <dir>` | The folders the worker may expose. A change rewrites the service and restarts it. |
-| `config get <key>`, `config set <key> <value>` | `name`, `rescan-interval` or `cloud`. `set` rewrites the service and restarts it. |
+| `config get <key>`, `config set <key> <value>` | `name`, `rescan-interval`, `cloud` or `relay-allow-lan`. `set` rewrites the service and restarts it. |
 | `doctor` | Checks the tools, the admin socket, the cloud and the roots. |
 | `update [--version <vX>] [--check]` | Replaces the binary with the latest release (or the one named) and restarts the service. A downgrade needs `--version`; inside Docker it refuses and prints the `docker pull` line. |
 | `version` | Prints the version and protocol. |
@@ -125,6 +125,22 @@ A tunnel (modes 1 and 2) reaches the worker at `http://localhost:<port>`, so the
 
 Every stream and subtitle byte still needs a grant from the cloud, whichever path it travels.
 
+## Web player and the IPTV relay
+
+The Watchools web app plays a worker's films and episodes in the browser (HLS, through hls.js, or natively on Safari). A page on https can only reach the worker's https remote address, never a LAN address (mixed content, and Chrome's Local Network Access), so a worker with remote access off cannot be played from the web.
+
+The web app also reads an Xtream or M3U list through the worker, because a browser cannot call a provider directly. It asks the cloud for a relay grant (protocol 3 workers only) and posts it to `POST /v1/relay/sessions` with the provider login and User-Agent in the body. The worker keeps the login in memory for the session (6 hours at most) and never writes it to disk or to a log; the app never puts it in a URL. The session's routes are `/v1/r/<token>/{api,playlist,guide,live}`; every upstream fetch is a GET or HEAD with a 64 MB cap and a 30 s deadline, and no cookie or authorization header is forwarded. A live channel is read from the provider by the worker and piped into ffmpeg (video copied when it is H.264, encoded otherwise, audio as stereo AAC) as an HLS playlist of 4 s segments; a session holds one upstream at a time, starting a channel stops the previous one, and a stream nobody reads stops after 12 s.
+
+The relay is not an open proxy. The dial policy runs when each connection is made, for every redirect hop too (at most 3), and refuses loopback, private (RFC 1918), link-local, CGNAT (100.64.0.0/10), unique local (IPv6), unspecified, multicast and broadcast addresses and IPv4-mapped forms of them. An Xtream API or EPG request reaches only the host the cloud bound to the login. If the provider is on your own network (a local mock, a provider box at home), turn the exception on:
+
+```sh
+watchools-worker config set relay-allow-lan true    # or --relay-allow-lan, or WATCHOOLS_WORKER_RELAY_ALLOW_LAN=true
+```
+
+It opens loopback, private, link-local, CGNAT and unique local ranges for the relay only; unspecified, multicast and broadcast stay refused.
+
+The relay answers browsers from the origins in the cloud's poll answer (`web_origins`, `https://watchools.com` by default). To walk a local web build, add its origin to `WATCHOOLS_WORKER_CORS_ORIGINS` (comma separated). Credentials mode is never allowed: the token in the path is the only key.
+
 ## Rescans
 
 The worker rescans every folder `--rescan-interval` (`WATCHOOLS_WORKER_RESCAN_INTERVAL`) after the last timed rescan ended, a Go duration such as `30m` or `2h`; the default is 30 minutes and `0` turns it off. The rescan runs beside the poll loop, so a slow walk of a network share does not make the worker read offline, and it never overlaps a scan the app asked for. A rescan probes only files whose size or mtime changed, and probes again a file whose earlier probe failed. A timed rescan uploads a folder only when its files (path, size, mtime) changed since the last upload; new or removed subtitles are served at once without one. A timed rescan that finds no file in a folder where the last scan found files keeps the index and uploads nothing, because an unmounted share looks empty; a `scan` request from the app always uploads and trusts the disk.
@@ -139,6 +155,7 @@ A subtitle file beside a video (`.srt`, `.ass`, `.ssa`, `.vtt`) is served with i
 - `--root` is an allowlist: the cloud can only ask for folders inside it, and the worker opens only paths from its own scan.
 - The worker never holds a user token. It keeps a worker token and the cloud's public keys, and verifies Ed25519-signed grants offline.
 - Every response carries `Cache-Control: no-store`; session tokens and the tunnel token never appear in logs.
+- A relay session's provider login and User-Agent live in memory only; relay logs name stream ids, never URLs. Relay fetches are denied private and special addresses at connect time unless `relay-allow-lan` is on.
 
 ## Building from source
 

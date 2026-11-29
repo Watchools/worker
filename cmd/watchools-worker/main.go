@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -56,6 +57,14 @@ const (
 
 	// nameEnv is the default of --name, else the host name.
 	nameEnv = "WATCHOOLS_WORKER_NAME"
+
+	// relayAllowLANEnv is the default of --relay-allow-lan, which the Linux
+	// installer writes to the env file.
+	relayAllowLANEnv = "WATCHOOLS_WORKER_RELAY_ALLOW_LAN"
+
+	// corsOriginsEnv lists web origins, comma separated, allowed beside the
+	// cloud's web_origins, for a walk of a local web build.
+	corsOriginsEnv = "WATCHOOLS_WORKER_CORS_ORIGINS"
 )
 
 const usage = `usage: watchools-worker <command> [flags]
@@ -72,7 +81,8 @@ commands:
   pair       get a pair code for the app's Add source > Watchools Server
   unpair     delete the worker from the cloud and forget the pairing [--yes]
   roots      list | add <dir> | remove <dir>: the folders the worker may expose
-  config     get <key> | set <key> <value>: name, rescan-interval or cloud
+  config     get <key> | set <key> <value>: name, rescan-interval, cloud or
+               relay-allow-lan (true lets the IPTV relay reach the home network)
   doctor     check the tools, the admin socket, the cloud and the roots
   update     replace this binary with the latest release [--version <vX>] [--check]
   version    print the version and protocol
@@ -99,6 +109,9 @@ run flags:
                       it off (default $` + rescanIntervalEnv + `, else 30m)
   --name <name>       name shown in the app (default $` + nameEnv + `, else the
                       host name)
+  --relay-allow-lan   let the IPTV relay fetch from loopback and private addresses
+                      (default $` + relayAllowLANEnv + `, else false); $` + corsOriginsEnv + `
+                      adds web origins, comma separated, to the cloud's
   --admin <path>      admin socket for status, pair and unpair (default
                       $RUNTIME_DIRECTORY/admin.sock, else <state>/admin.sock;
                       \\.\pipe\watchools-worker on Windows)
@@ -166,6 +179,19 @@ func runServe(args []string, stderr io.Writer) int {
 	}
 
 	rescanInterval := flags.Duration("rescan-interval", rescanDefault, "rescan every folder this often; 0 is off")
+
+	relayAllowLANDefault, err := boolEnv(relayAllowLANEnv)
+	if err != nil {
+		fmt.Fprintf(stderr, "$%s: %v\n", relayAllowLANEnv, err)
+
+		return exitUsage
+	}
+
+	relayAllowLAN := flags.Bool(
+		"relay-allow-lan",
+		relayAllowLANDefault,
+		"let the IPTV relay fetch from loopback and private addresses",
+	)
 	adminPath := flags.String(
 		"admin",
 		"",
@@ -225,6 +251,8 @@ func runServe(args []string, stderr io.Writer) int {
 			Name:           shared.name,
 			RescanInterval: *rescanInterval,
 			Admin:          *adminPath,
+			RelayAllowLAN:  *relayAllowLAN,
+			CORSOrigins:    listEnv(corsOriginsEnv),
 			Prober:         scan.NewFFProbe(),
 			Logger:         logger,
 		}).Run(ctx)
@@ -373,6 +401,31 @@ func durationEnv(name string, fallback time.Duration) (time.Duration, error) {
 	}
 
 	return time.ParseDuration(value)
+}
+
+// boolEnv parses the environment variable name as a Go bool, false when it
+// is unset or empty.
+func boolEnv(name string) (bool, error) {
+	value := os.Getenv(name)
+	if value == "" {
+		return false, nil
+	}
+
+	return strconv.ParseBool(value)
+}
+
+// listEnv is the non-empty, trimmed entries of the comma separated
+// environment variable name.
+func listEnv(name string) []string {
+	var entries []string
+
+	for entry := range strings.SplitSeq(os.Getenv(name), ",") {
+		if entry = strings.TrimSpace(entry); entry != "" {
+			entries = append(entries, entry)
+		}
+	}
+
+	return entries
 }
 
 // finish runs action until SIGINT or SIGTERM, which is a clean exit.

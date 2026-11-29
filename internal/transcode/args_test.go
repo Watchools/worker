@@ -588,6 +588,109 @@ func TestArgsFixedGOPNeedsAKnownFrameRate(t *testing.T) {
 	}
 }
 
+// liveChannel is the head of a relayed 1080i MPEG-2 channel as the probe
+// reads it.
+func liveChannel(codec string) scan.Facts {
+	return scan.Facts{
+		VideoCodec: codec,
+		Width:      1920,
+		Height:     1080,
+		FrameRate:  25,
+		VideoRange: scan.RangeSDR,
+	}
+}
+
+func TestLiveArgsGoldenCopy(t *testing.T) {
+	got, err := LiveArgs(VideoSpec{Codec: VideoCopy}, liveChannel("h264"), capability.Encoder{}, outDir)
+	if err != nil {
+		t.Fatalf("LiveArgs: %v", err)
+	}
+
+	want := []string{
+		"-hide_banner", "-nostdin", "-loglevel", "error", "-y",
+		"-protocol_whitelist", "pipe",
+		"-f", "mpegts",
+		"-i", "pipe:0",
+		"-map", "0:V:0",
+		"-map", "0:a:0?",
+		"-c:v", "copy",
+		"-c:a", "aac", "-ac", "2", "-b:a", "128k",
+		"-f", "hls",
+		"-hls_time", "4",
+		"-hls_playlist_type", "event",
+		"-hls_list_size", "0",
+		"-hls_segment_type", "mpegts",
+		"-hls_segment_filename", filepath.Join(outDir, "%d.ts"),
+		filepath.Join(outDir, PlaylistName),
+	}
+
+	if !slices.Equal(got, want) {
+		t.Fatalf("argv mismatch\n got: %q\nwant: %q", got, want)
+	}
+}
+
+func TestLiveArgsEncodesToH264WithAKeyframeEverySegment(t *testing.T) {
+	video := VideoSpec{
+		Codec:  VideoH264,
+		Height: 720,
+		Kbps:   3000,
+	}
+
+	got, err := LiveArgs(video, liveChannel("mpeg2video"), videotoolbox, outDir)
+	if err != nil {
+		t.Fatalf("LiveArgs: %v", err)
+	}
+
+	assertSeq(t, got, "-i", "pipe:0")
+	assertSeq(t, got, "-c:v", "h264_videotoolbox")
+	assertSeq(t, got, "-vf", "scale=-2:720,format=yuv420p")
+	assertSeq(t, got, "-force_key_frames", "expr:gte(t,n_forced*4)")
+	assertSeq(t, got, "-g", "100")
+	assertSeq(t, got, "-hls_time", "4")
+	assertAbsent(t, got, "-copyts", "-ss")
+
+	for _, arg := range got {
+		if strings.Contains(arg, "http") || strings.Contains(arg, "://") || strings.Contains(arg, "file,") {
+			t.Fatalf("argument %q lets ffmpeg open something but its stdin", arg)
+		}
+	}
+}
+
+func TestLiveArgsRefusesWhatABrowserCannotPlay(t *testing.T) {
+	cases := map[string]struct {
+		video VideoSpec
+		facts scan.Facts
+		want  error
+	}{
+		"copy of mpeg2": {
+			video: VideoSpec{Codec: VideoCopy},
+			facts: liveChannel("mpeg2video"),
+			want:  ErrInvalidSpec,
+		},
+		"hevc target": {
+			video: VideoSpec{Codec: VideoHEVC, Height: 720, Kbps: 3000},
+			facts: liveChannel("mpeg2video"),
+			want:  ErrInvalidSpec,
+		},
+		"no height": {
+			video: VideoSpec{Codec: VideoH264, Kbps: 3000},
+			facts: liveChannel("mpeg2video"),
+			want:  ErrInvalidSpec,
+		},
+		"no video": {
+			video: VideoSpec{Codec: VideoCopy},
+			facts: scan.Facts{},
+			want:  ErrUnknownFacts,
+		},
+	}
+
+	for name, tc := range cases {
+		if _, err := LiveArgs(tc.video, tc.facts, x264, outDir); !errors.Is(err, tc.want) {
+			t.Errorf("%s: err = %v, want %v", name, err, tc.want)
+		}
+	}
+}
+
 func TestSubtitleArgsExtractsEveryTextStreamInOneRun(t *testing.T) {
 	outputs := []SubtitleOutput{
 		{Index: 3, File: filepath.Join(outDir, "sub3.part")},

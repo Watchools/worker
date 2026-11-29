@@ -1,0 +1,18 @@
+{
+  "endpoint": "POST http://192.168.1.20:8737/v1/relay/sessions",
+  "auth": "relay grant in body",
+  "request": {
+    "grant": "eyJ2IjoxLCJraWQiOiIwZjNmOTViYjlkM2M1Y2VlIiwid2lkIjoiOWQyZjZjMWUtNGI3YS00YzU1LTllMGQtMmE4YjNmNzFjNmQ0Iiwic3JjIjoiM2I4ZTFmNDAtN2MyZC00YTllLWI1ZjEtNmQwYzJlOGE0ZjE3IiwiaG9zdCI6Imh0dHA6Ly9wYW5lbC5leGFtcGxlLnRlc3Q6ODA4MCIsImtpbmQiOiJyZWxheSIsImlhdCI6MTc5NTkwMDAwMCwiZXhwIjoxNzk1OTAwMDYwLCJqdGkiOiI0YTdjOWUyMS01YjNkLTRmOGEtOWM2ZS0xZDJiM2Y0YTVlNjAifQ.ZM4q3wH9RR6Zr8LezaKCsKbjCKqiyXgnqwhiCpB2vktpv35rQv93H3he9joyhBKwbPZgJICaZh2JiNvQefR2Cw",
+    "credential": {
+      "kind": "xtream",
+      "base_url": "http://panel.example.test:8080",
+      "username": "demo",
+      "password": "demo"
+    },
+    "user_agent": "VLC/3.0.20 LibVLC/3.0.20"
+  },
+  "status": 201,
+  "response": {
+    "relay_url": "http://192.168.1.20:8737/v1/r/6GDyHNB7Sm20jGqeT1aSxL6wvcOVieFBygIpU7nV8ko"
+  }
+}
