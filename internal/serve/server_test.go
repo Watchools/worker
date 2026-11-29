@@ -57,7 +57,7 @@ type harness struct {
 }
 
 // hardwareH264 is an encoder that passed its test encode.
-var hardwareH264 = capability.Encoder{Name: "h264_videotoolbox", Codec: "h264", HW: true}
+var hardwareH264 = capability.Encoder{Name: "h264_videotoolbox", Codec: "h264", HW: true, FPS1080p: 300}
 
 // newHarness serves on a machine with a hardware h264 encoder.
 func newHarness(t *testing.T) *harness {
@@ -106,6 +106,7 @@ func newHarnessWith(t *testing.T, encoders ...capability.Encoder) *harness {
 		},
 		CacheRoot: t.TempDir(),
 		Start:     h.ffmpeg.start,
+		Keyframes: everySixSeconds,
 	})
 	h.http = httptest.NewServer(h.server)
 	t.Cleanup(h.http.Close)
@@ -1183,19 +1184,20 @@ func (f *fakeFFmpeg) start(args []string, input *os.File) (transcode.Process, er
 		done:  make(chan struct{}),
 	}
 
+	// An extraction's first output follows -f webvtt; an encode or a remux
+	// writes beside its last argument.
 	for at, arg := range args {
 		switch arg {
-		case "-start_number":
+		case "-start_number", "-segment_start_number":
 			run.start, _ = strconv.Atoi(args[at+1])
-		case "-hls_segment_filename":
-			run.dir = filepath.Dir(args[at+1])
+		case "webvtt":
+			if run.out == "" && args[at-1] == "-f" {
+				run.out = args[at+1]
+			}
 		}
 	}
 
-	if run.dir == "" {
-		run.out = args[len(args)-1]
-		run.dir = filepath.Dir(run.out)
-	}
+	run.dir = filepath.Dir(args[len(args)-1])
 
 	f.runs++
 	f.started <- run
@@ -1221,6 +1223,17 @@ func (f *fakeFFmpeg) next(t *testing.T) *fakeRun {
 
 		return nil
 	}
+}
+
+// everySixSeconds is the keyframe reader of a movie keyed every 6 s.
+func everySixSeconds(context.Context, *os.File, string) ([]float64, error) {
+	keyframes := []float64{}
+
+	for at := 0; at < 7200; at += transcode.SegmentSeconds {
+		keyframes = append(keyframes, float64(at))
+	}
+
+	return keyframes, nil
 }
 
 // movieFacts is a 2 hour 4K HEVC file with an AAC track, a text and an image
@@ -1483,6 +1496,31 @@ func TestSegmentNamesAreCanonicalIntegers(t *testing.T) {
 	}
 }
 
+func TestHeadOnARenditionFileStartsNoFFmpeg(t *testing.T) {
+	h := newHarness(t)
+	h.rescan(movieFacts())
+
+	play := remuxPlay()
+	play.Segment = grant.SegmentFMP4
+	base := strings.TrimSuffix(h.openStream(play).SessionURL, "/stream")
+
+	for _, path := range []string{"/seg/0.m4s", "/init.mp4", "/vtt/0.vtt"} {
+		resp := h.do(http.MethodHead, base+path, nil)
+		assertStatus(t, resp, http.StatusMethodNotAllowed)
+
+		if got := resp.Header.Get("Allow"); got != http.MethodGet {
+			t.Fatalf("HEAD %s Allow = %q, want GET", path, got)
+		}
+	}
+
+	// The playlists are text the session already holds: HEAD stays cheap.
+	assertStatus(t, h.do(http.MethodHead, base+"/master.m3u8", nil), http.StatusOK)
+
+	if h.ffmpeg.count() != 0 {
+		t.Fatalf("HEAD started %d runs, want none", h.ffmpeg.count())
+	}
+}
+
 func TestAnEmbeddedSubtitleIsServedAsWebVTT(t *testing.T) {
 	h := newHarness(t)
 	h.rescan(movieFacts())
@@ -1548,7 +1586,7 @@ func TestRevokeKillsTheEncoder(t *testing.T) {
 }
 
 func TestATranscodeOverTheCapIsBusy(t *testing.T) {
-	h := newHarnessWith(t, capability.Encoder{Name: "libx264", Codec: "h264"})
+	h := newHarnessWith(t, capability.Encoder{Name: "libx264", Codec: "h264", FPS1080p: 120})
 	h.rescan(movieFacts())
 
 	h.openStream(transcodePlay())

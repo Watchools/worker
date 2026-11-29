@@ -15,12 +15,13 @@ import (
 	"github.com/watchools/worker/internal/scan"
 )
 
-// SegmentSeconds is the HLS segment length; segment n starts at
-// n*SegmentSeconds of the item.
+// SegmentSeconds is the HLS segment length of an encode, which forces a
+// keyframe every SegmentSeconds; a remux groups source GOPs into segments of
+// about this length (KeyframeTimeline).
 const SegmentSeconds = 6
 
-// PlaylistName is the playlist ffmpeg writes in the output directory. The
-// session serves its own precomputed playlist, never this one.
+// PlaylistName is the playlist ffmpeg writes in the output directory of an
+// encode. The session serves its own precomputed playlist, never this one.
 const PlaylistName = "ffmpeg.m3u8"
 
 // InitName is the fMP4 init segment ffmpeg writes beside the segments.
@@ -30,11 +31,23 @@ const InitName = "init.mp4"
 // and handed to ffmpeg as its fd 3, so ffmpeg never opens a path by name.
 const UnixInput = "/dev/fd/3"
 
+// seekLead is how far before a remux segment's keyframe a restart seeks, in
+// seconds: the keyframe times are printed to the microsecond, and a seek a
+// hair past the keyframe would drop it.
+const seekLead = 0.001
+
+// fragmentFlags make each fMP4 segment of a remux a run of moof+mdat
+// fragments after the shared init.mp4, timed from the source clock
+// (frag_discont, and no shift to zero) so a restart's segments line up with
+// the first run's.
+const fragmentFlags = "movflags=+frag_keyframe+empty_moov+default_base_moof+frag_discont" +
+	":avoid_negative_ts=disabled"
+
 var (
 	// ErrInvalidSpec means the play decision cannot be turned into a run.
 	ErrInvalidSpec = errors.New("transcode: invalid play")
 	// ErrUnknownFacts means the play needs a media fact the scan did not
-	// record.
+	// record, or one that is out of bounds.
 	ErrUnknownFacts = errors.New("transcode: media facts unknown")
 )
 
@@ -100,6 +113,13 @@ type AudioSpec struct {
 	Kbps     int
 }
 
+// SubtitleOutput is one WebVTT file a subtitle extraction writes.
+type SubtitleOutput struct {
+	// Index is ffprobe's stream index of an embedded text subtitle.
+	Index int
+	File  string
+}
+
 // textSubtitleCodecs are the embedded subtitle codecs ffmpeg converts to
 // WebVTT; image subtitles would need burn-in.
 var textSubtitleCodecs = []string{
@@ -123,15 +143,18 @@ func Input(goos, verifiedPath string) string {
 }
 
 // Args is the ffmpeg argv (no shell, no binary) that writes spec as HLS
-// segments into outDir, starting at segment startSegment. encoder is read
-// only for ModeTranscode and must be the one ChooseEncoder gave for
-// spec.Video.Codec. It fails with ErrInvalidSpec for an invalid or direct
-// play, ErrNoEncoder for an encoder it cannot drive, and ErrUnknownFacts when
-// the encode needs a fact the scan lacks.
+// segments into outDir, cut where timeline says, starting at segment
+// startSegment. encoder is read only for ModeTranscode and must be the one
+// ChooseEncoder gave for spec.Video.Codec. A transcode takes GridTimeline, a
+// remux the KeyframeTimeline of the item's own keyframes. It fails with
+// ErrInvalidSpec for an invalid or direct play or a segment outside the
+// timeline, ErrNoEncoder for an encoder it cannot drive, and ErrUnknownFacts
+// when the encode needs a fact the scan lacks.
 func Args(
 	spec Spec,
 	facts scan.Facts,
 	encoder capability.Encoder,
+	timeline Timeline,
 	input string,
 	startSegment int,
 	outDir string,
@@ -141,8 +164,8 @@ func Args(
 		return nil, err
 	}
 
-	if startSegment < 0 {
-		return nil, fmt.Errorf("%w: start segment %d", ErrInvalidSpec, startSegment)
+	if startSegment < 0 || startSegment >= timeline.Count() {
+		return nil, fmt.Errorf("%w: segment %d of %d", ErrInvalidSpec, startSegment, timeline.Count())
 	}
 
 	if facts.VideoCodec == "" {
@@ -153,8 +176,6 @@ func Args(
 		return nil, fmt.Errorf("%w: stream %d is no audio stream", ErrInvalidSpec, spec.Audio.Index)
 	}
 
-	offset := startSegment * SegmentSeconds
-
 	device := []string{}
 	video := []string{
 		"-c:v", "copy",
@@ -163,7 +184,7 @@ func Args(
 	if spec.Mode == ModeTranscode {
 		var err error
 
-		device, video, err = encodeArgs(spec.Video, facts, encoder, offset)
+		device, video, err = encodeArgs(spec.Video, facts, encoder)
 		if err != nil {
 			return nil, err
 		}
@@ -174,22 +195,32 @@ func Args(
 		video = append(video, "-tag:v", "hvc1")
 	}
 
-	// 2. Input: device setup and the seek are input options.
+	// 2. Input: device setup and the seek are input options. A remux seeks
+	// just before its keyframe and drops what precedes the seek point
+	// (-copypriorss 0), so the run opens on exactly that keyframe.
 	args := []string{
 		"-hide_banner",
 		"-nostdin",
+		"-loglevel", "error",
 		"-y",
 	}
 	args = append(args, device...)
 
 	if startSegment > 0 {
-		args = append(args, "-ss", strconv.Itoa(offset))
+		seek := timeline.Starts[startSegment]
+		if spec.Mode == ModeRemux {
+			seek -= seekLead
+			video = append(video, "-copypriorss", "0")
+		}
+
+		args = append(args, "-ss", seconds(seek))
 	}
 
+	// 0:V:0 is the first video stream that is not an attached picture.
 	args = append(args,
 		"-protocol_whitelist", "file,pipe",
 		"-i", input,
-		"-map", "0:v:0",
+		"-map", "0:V:0",
 		"-map", "0:"+strconv.Itoa(spec.Audio.Index),
 	)
 
@@ -197,36 +228,52 @@ func Args(
 	args = append(args, video...)
 	args = append(args, audioArgs(spec.Audio)...)
 
-	// 4. HLS output; -copyts keeps source time so segment n starts at n*6 s
-	// after a restart, matching the precomputed playlist.
+	// 4. Output; -copyts keeps source time, so a restart's segments carry the
+	// timestamps the first run's would have.
 	args = append(args,
 		"-copyts",
 		"-avoid_negative_ts", "disabled",
 	)
-	args = append(args, hlsArgs(spec.Segment, startSegment, outDir)...)
 
-	return args, nil
-}
-
-// SubtitleArgs is the ffmpeg argv that extracts the embedded text subtitle
-// stream index (ffprobe's stream index) of the item to WebVTT at outFile. It
-// fails with ErrInvalidSpec when index is not a text subtitle stream.
-func SubtitleArgs(facts scan.Facts, input string, index int, outFile string) ([]string, error) {
-	if !hasTextSubtitle(facts, index) {
-		return nil, fmt.Errorf("%w: stream %d is no text subtitle", ErrInvalidSpec, index)
+	if spec.Mode == ModeRemux {
+		return append(args, segmentArgs(spec.Segment, timeline, startSegment, outDir)...), nil
 	}
 
-	return []string{
+	return append(args, hlsArgs(spec.Segment, startSegment, outDir)...), nil
+}
+
+// SubtitleArgs is the ffmpeg argv that extracts every one of outputs, each
+// an embedded text subtitle stream of the item, to its WebVTT file in one
+// read of the item. It fails with ErrInvalidSpec when outputs is empty or
+// names a stream that is not a text subtitle.
+func SubtitleArgs(facts scan.Facts, input string, outputs []SubtitleOutput) ([]string, error) {
+	if len(outputs) == 0 {
+		return nil, fmt.Errorf("%w: no subtitle to extract", ErrInvalidSpec)
+	}
+
+	args := []string{
 		"-hide_banner",
 		"-nostdin",
+		"-loglevel", "error",
 		"-y",
 		"-protocol_whitelist", "file,pipe",
 		"-i", input,
-		"-map", "0:" + strconv.Itoa(index),
-		"-c:s", "webvtt",
-		"-f", "webvtt",
-		outFile,
-	}, nil
+	}
+
+	for _, output := range outputs {
+		if !hasTextSubtitle(facts, output.Index) {
+			return nil, fmt.Errorf("%w: stream %d is no text subtitle", ErrInvalidSpec, output.Index)
+		}
+
+		args = append(args,
+			"-map", "0:"+strconv.Itoa(output.Index),
+			"-c:s", "webvtt",
+			"-f", "webvtt",
+			output.File,
+		)
+	}
+
+	return args, nil
 }
 
 func (s Spec) validate() error {
@@ -289,12 +336,7 @@ func (a AudioSpec) validate() error {
 
 // encodeArgs gives the device options that precede the input and the video
 // output options for one encode.
-func encodeArgs(
-	video VideoSpec,
-	facts scan.Facts,
-	encoder capability.Encoder,
-	offset int,
-) ([]string, []string, error) {
+func encodeArgs(video VideoSpec, facts scan.Facts, encoder capability.Encoder) ([]string, []string, error) {
 	if encoder.Codec != string(video.Codec) {
 		return nil, nil, fmt.Errorf("%w: encoder %s for %s", ErrInvalidSpec, encoder.Name, video.Codec)
 	}
@@ -304,17 +346,22 @@ func encodeArgs(
 		return nil, nil, fmt.Errorf("%w: %s", ErrNoEncoder, encoder.Name)
 	}
 
+	hdr := encodeRange(video, facts)
+	if hdr != scan.RangeSDR && fam == familyV4L2M2M {
+		return nil, nil, fmt.Errorf("%w: %s has no Main10 for %s", ErrNoEncoder, encoder.Name, hdr)
+	}
+
 	scale, err := scaleFilter(fam, video.Height, facts)
 	if err != nil {
 		return nil, nil, err
 	}
 
-	keyframes, err := keyframeArgs(fam, facts.FrameRate, offset)
+	keyframes, err := keyframeArgs(fam, facts.FrameRate)
 	if err != nil {
 		return nil, nil, err
 	}
 
-	device, upload := deviceSetup(fam)
+	device, upload := deviceSetup(fam, hdr != scan.RangeSDR)
 	bitrate := strconv.Itoa(video.Kbps) + "k"
 
 	args := []string{
@@ -323,6 +370,10 @@ func encodeArgs(
 
 	if fam == familyX264 {
 		args = append(args, "-preset", "veryfast")
+	}
+
+	if hdr != scan.RangeSDR {
+		args = append(args, "-profile:v", "main10")
 	}
 
 	args = append(args,
@@ -338,25 +389,81 @@ func encodeArgs(
 		)
 	}
 
+	args = append(args, colorArgs(hdr)...)
+
 	return device, append(args, keyframes...), nil
 }
 
+// encodeRange is the range an encode keeps: an hevc target of an HDR10 or
+// HLG source is encoded Main10 with the source's BT.2020 colour; anything
+// else leaves as SDR, since there is no tone mapping yet.
+func encodeRange(video VideoSpec, facts scan.Facts) scan.VideoRange {
+	if video.Codec == VideoHEVC && (facts.VideoRange == scan.RangeHDR10 || facts.VideoRange == scan.RangeHLG) {
+		return facts.VideoRange
+	}
+
+	return scan.RangeSDR
+}
+
+// outputRange is the range of the video leaving ffmpeg: a copy keeps the
+// source's.
+func outputRange(video VideoSpec, facts scan.Facts) scan.VideoRange {
+	if video.Codec == VideoCopy {
+		return facts.VideoRange
+	}
+
+	return encodeRange(video, facts)
+}
+
+// colorArgs tag the encode's colour, so a player never guesses: BT.2020 with
+// the HDR transfer, else BT.709.
+func colorArgs(hdr scan.VideoRange) []string {
+	switch hdr {
+	case scan.RangeHDR10:
+		return []string{
+			"-color_primaries", "bt2020",
+			"-color_trc", "smpte2084",
+			"-colorspace", "bt2020nc",
+		}
+	case scan.RangeHLG:
+		return []string{
+			"-color_primaries", "bt2020",
+			"-color_trc", "arib-std-b67",
+			"-colorspace", "bt2020nc",
+		}
+	default:
+		return []string{
+			"-color_primaries", "bt709",
+			"-color_trc", "bt709",
+			"-colorspace", "bt709",
+		}
+	}
+}
+
 // deviceSetup gives the hardware device options and the filter that ends the
-// -vf chain. Output is 8-bit 4:2:0 for every family: there is no tone
-// mapping yet, and it is the format every test-encoded encoder accepted.
-func deviceSetup(fam family) ([]string, string) {
+// -vf chain: 4:2:0 at 8 bits, or at 10 bits (P010) for a Main10 encode.
+func deviceSetup(fam family, tenBit bool) ([]string, string) {
+	format := "nv12"
+	if tenBit {
+		format = "p010le"
+	}
+
 	switch fam {
 	case familyVAAPI:
 		return []string{
 			"-vaapi_device", "/dev/dri/renderD128",
-		}, "format=nv12,hwupload"
+		}, "format=" + format + ",hwupload"
 	case familyQSV:
 		return []string{
 			"-init_hw_device", "qsv=hw",
 			"-filter_hw_device", "hw",
-		}, "format=nv12,hwupload=extra_hw_frames=64,format=qsv"
+		}, "format=" + format + ",hwupload=extra_hw_frames=64,format=qsv"
 	default:
-		return []string{}, "format=yuv420p"
+		if !tenBit {
+			format = "yuv420p"
+		}
+
+		return []string{}, "format=" + format
 	}
 }
 
@@ -386,33 +493,38 @@ func scaleFilter(fam family, target int, facts scan.Facts) (string, error) {
 	return "scale=" + strconv.Itoa(int(width)) + ":" + strconv.Itoa(height), nil
 }
 
-// keyframeArgs puts a keyframe at every segment boundary. libx264 and vaapi
-// key on time; the others cannot force keyframes and take a fixed GOP of one
-// segment, which needs the frame rate. offset is the seek in seconds: with
-// -copyts the frame clock starts there.
-func keyframeArgs(fam family, frameRate float64, offset int) ([]string, error) {
-	if fam == familyX264 || fam == familyVAAPI {
-		grid := "n_forced*" + strconv.Itoa(SegmentSeconds)
-		if offset > 0 {
-			grid = strconv.Itoa(offset) + "+" + grid
-		}
+// keyframeArgs puts a keyframe at every segment boundary. Every family but
+// v4l2m2m honours forced keyframes on the time grid; with -copyts, t counts
+// from the first encoded frame (ffmpeg_enc.c ref_pts), so the grid needs no
+// seek offset. The fixed-GOP families also take -g of one segment, rounded
+// up, as an upper bound, which needs the frame rate; v4l2m2m has only that
+// GOP, so a frame rate that is not a whole multiple drifts there.
+func keyframeArgs(fam family, frameRate float64) ([]string, error) {
+	forced := []string{
+		"-force_key_frames", "expr:gte(t,n_forced*" + strconv.Itoa(SegmentSeconds) + ")",
+	}
 
-		return []string{
-			"-force_key_frames", "expr:gte(t," + grid + ")",
-			"-sc_threshold", "0",
-		}, nil
+	if fam == familyX264 || fam == familyVAAPI {
+		return append(forced, "-sc_threshold", "0"), nil
 	}
 
 	if frameRate <= 0 {
 		return nil, fmt.Errorf("%w: a fixed GOP needs the frame rate", ErrUnknownFacts)
 	}
 
-	gop := strconv.Itoa(int(math.Round(frameRate * SegmentSeconds)))
+	gop := strconv.Itoa(int(math.Ceil(frameRate*SegmentSeconds - 1e-9)))
 
-	return []string{
-		"-g", gop,
-		"-keyint_min", gop,
-	}, nil
+	switch fam {
+	case familyV4L2M2M:
+		return []string{
+			"-g", gop,
+			"-keyint_min", gop,
+		}, nil
+	case familyNVENC:
+		return append(forced, "-forced-idr", "1", "-g", gop), nil
+	default:
+		return append(forced, "-g", gop), nil
+	}
 }
 
 func audioArgs(audio AudioSpec) []string {
@@ -429,10 +541,12 @@ func audioArgs(audio AudioSpec) []string {
 	}
 }
 
+// hlsArgs is the output of an encode: the HLS muxer cuts at the first
+// keyframe past every SegmentSeconds, which is where the encoder forced one.
 func hlsArgs(segment Segment, startSegment int, outDir string) []string {
-	segmentType, extension := "mpegts", "ts"
+	segmentType := "mpegts"
 	if segment == SegmentFMP4 {
-		segmentType, extension = "fmp4", "m4s"
+		segmentType = "fmp4"
 	}
 
 	args := []string{
@@ -451,14 +565,67 @@ func hlsArgs(segment Segment, startSegment int, outDir string) []string {
 		args = append(args, "-start_number", strconv.Itoa(startSegment))
 	}
 
-	// The segment name is a printf template, so a % in the directory is
-	// doubled to stay literal.
-	pattern := filepath.Join(strings.ReplaceAll(outDir, "%", "%%"), "%d."+extension)
-
 	return append(args,
-		"-hls_segment_filename", pattern,
+		"-hls_segment_filename", segmentPattern(segment, outDir),
 		filepath.Join(outDir, PlaylistName),
 	)
+}
+
+// segmentArgs is the output of a remux: the segment muxer cuts at exactly
+// the timeline's keyframes, which the HLS muxer cannot be told. Its cut times
+// count from the run's first video packet, the keyframe the run opened on,
+// and a cut takes the first keyframe within a millisecond of its time.
+func segmentArgs(segment Segment, timeline Timeline, startSegment int, outDir string) []string {
+	args := []string{
+		"-f", "segment",
+	}
+
+	if segment == SegmentFMP4 {
+		args = append(args,
+			"-segment_format", "mp4",
+			"-segment_format_options", fragmentFlags,
+			"-individual_header_trailer", "0",
+			"-segment_header_filename", filepath.Join(outDir, InitName),
+		)
+	} else {
+		// Each segment gets its own muxer, which would otherwise shift the
+		// first one's timestamps by the audio's negative start.
+		args = append(args,
+			"-segment_format", "mpegts",
+			"-segment_format_options", "avoid_negative_ts=disabled",
+		)
+	}
+
+	opening := timeline.Starts[startSegment]
+	cuts := []string{}
+
+	for _, at := range timeline.Starts[startSegment+1:] {
+		cuts = append(cuts, seconds(at-opening))
+	}
+
+	if len(cuts) > 0 {
+		args = append(args,
+			"-segment_times", strings.Join(cuts, ","),
+			"-segment_time_delta", seconds(seekLead),
+		)
+	}
+
+	return append(args,
+		"-segment_start_number", strconv.Itoa(startSegment),
+		segmentPattern(segment, outDir),
+	)
+}
+
+// segmentPattern is the printf template of the segment files, a % in the
+// directory doubled to stay literal.
+func segmentPattern(segment Segment, outDir string) string {
+	return filepath.Join(strings.ReplaceAll(outDir, "%", "%%"), "%d"+segmentExtension(segment))
+}
+
+// seconds formats a time for ffmpeg to the microsecond, without trailing
+// zeros.
+func seconds(at float64) string {
+	return strconv.FormatFloat(math.Round(at*1e6)/1e6, 'f', -1, 64)
 }
 
 // outputCodec is the codec the video stream leaves ffmpeg in.

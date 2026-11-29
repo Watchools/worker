@@ -134,23 +134,34 @@ Default listen `:8737`. Every response carries `Cache-Control: no-store`.
 | `GET\|HEAD /v1/s/{token}/stream` | | `http.ServeContent` through `os.OpenRoot(folder).Open(rel)`, explicit Content-Type from an extension map, strong ETag; every session, a stream grant's included | 404 unknown or expired token; `Cache-Control: no-store` also on 404 and 416 |
 | `GET\|HEAD /v1/s/{token}/subs/{n}` | | the session video's n-th sidecar through `os.OpenRoot(folder)`, as UTF-8 (a file that is not valid UTF-8 is decoded as UTF-16 by its byte order mark, else Windows-1254); `.srt .ass .ssa` as `text/plain; charset=utf-8`, `.vtt` as `text/vtt; charset=utf-8` | 404 for an unknown, expired or revoked token, an `n` the scan did not record, or a file that is no longer the regular file scanned |
 | `GET\|HEAD /v1/s/{token}/speed?bytes=<n>` | | n random bytes, `application/octet-stream`, `1 <= n <= 10485760` (10 MiB), on every session | 400 `invalid_request` for a missing, non-canonical or out-of-range `n`; 404 unknown, expired or revoked token |
-| `GET\|HEAD /v1/s/{token}/master.m3u8` | | `application/vnd.apple.mpegurl`: one `#EXT-X-STREAM-INF` (`BANDWIDTH`, `RESOLUTION` when the size is known, `CODECS` when every stream has an RFC 6381 name, `VIDEO-RANGE`: `SDR` for an encode, the source's `PQ`/`HLG`/`SDR` for copied video) pointing at `v.m3u8` | 404 for a token without an HLS session |
-| `GET\|HEAD /v1/s/{token}/v.m3u8` | | VOD playlist computed from the duration: 6 s segments `seg/<n>.ts` (TS, version 3) or `seg/<n>.m4s` after `#EXT-X-MAP:URI="init.mp4"` (fMP4, version 6), the last one the remainder, `#EXT-X-ENDLIST` | as above |
-| `GET\|HEAD /v1/s/{token}/init.mp4` | | the fMP4 init segment, once the run's second segment exists | 404 for a TS session |
-| `GET\|HEAD /v1/s/{token}/seg/<n>.<ts\|m4s>` | | segment n (`video/mp2t` or `video/mp4`), answered only once complete: segment n+1 exists or the ffmpeg run that wrote it exited cleanly. A request behind the running encoder or more than 4 segments (24 s) ahead of it restarts ffmpeg at n | 404 for a name that is not a canonical integer with the session's extension, or n past the last segment; 502 `transcode_failed` when ffmpeg exited with an error; 503 `busy` when a restart finds no transcode slot |
-| `GET\|HEAD /v1/s/{token}/vtt/<i>.vtt` | | the i-th listed embedded text subtitle as `text/vtt; charset=utf-8`, extracted by ffmpeg once per session | 404 for an unlisted `i`; 502 `transcode_failed` |
+| `GET\|HEAD /v1/s/{token}/master.m3u8` | | `application/vnd.apple.mpegurl`: one `#EXT-X-STREAM-INF` (`BANDWIDTH`, `RESOLUTION` when the size is known, `CODECS` when every stream has an RFC 6381 name, `VIDEO-RANGE`: the source's `PQ`/`HLG`/`SDR` for copied video and for an hevc encode of an HDR10 or HLG source (encoded Main10, BT.2020), else `SDR` for an encode, tagged BT.709) pointing at `v.m3u8` | 404 for a token without an HLS session |
+| `GET\|HEAD /v1/s/{token}/v.m3u8` | | VOD playlist computed at session open: an encode's 6 s segments; a remux's segments open on the source's keyframes (read with ffprobe at open), each source GOP run of at least 5.5 s one segment, `#EXT-X-TARGETDURATION` the longest rounded up. `seg/<n>.ts` (TS, version 3) or `seg/<n>.m4s` after `#EXT-X-MAP:URI="init.mp4"` (fMP4, version 6), the last one the remainder, `#EXT-X-ENDLIST` | as above |
+| `GET /v1/s/{token}/init.mp4` | | the fMP4 init segment, once the run's second segment exists | 404 for a TS session; 405 for HEAD |
+| `GET /v1/s/{token}/seg/<n>.<ts\|m4s>` | | segment n (`video/mp2t` or `video/mp4`), answered only once complete: segment n+1 exists or the ffmpeg run that wrote it exited cleanly. A request waits while the running encoder is writing n or at most 4 segments short of it; otherwise (nothing running, further ahead, or n missing from disk behind the encoder or after a run that ended) ffmpeg restarts at n | 404 for a name that is not a canonical integer with the session's extension, n past the last segment, or a run started for n that ended without it; 405 for HEAD, which would start ffmpeg; 502 `transcode_failed` when ffmpeg exited with an error; 503 `busy` when a restart finds no transcode slot |
+| `GET /v1/s/{token}/vtt/<i>.vtt` | | the i-th listed embedded text subtitle as `text/vtt; charset=utf-8`; the first request extracts every listed one in one ffmpeg run of the session | 404 for an unlisted `i`; 405 for HEAD; 502 `transcode_failed` |
 
 HLS sessions (worker side):
 
-- One ffmpeg per session, started at the first segment request (`-ss n*6`, `-start_number n`, `-copyts`), reading the
-  item as fd 3 (`/dev/fd/3`, opened through `os.OpenRoot(folder)`, `-protocol_whitelist file,pipe`); on Windows, which
-  has no fd passing, the verified absolute path. Each run is its own process group (a Job object on Windows) and is
-  killed with its children 60 s after the session's last request ends, on revoke, on session expiry and when the
-  worker stops. A subtitle extraction is a second, short run killed the same way.
+- One ffmpeg per session, started at the first segment request, `-copyts`, reading the item as fd 3 (`/dev/fd/3`,
+  opened through `os.OpenRoot(folder)`, `-protocol_whitelist file,pipe`); on Windows, which has no fd passing, the
+  verified absolute path. An encode runs the HLS muxer (`-ss n*6`, `-start_number n`) with a keyframe forced every
+  6 s (`expr:gte(t,n_forced*6)`, also on VideoToolbox, QSV and NVENC with `-forced-idr 1`; v4l2m2m takes a fixed GOP).
+  A remux runs the segment muxer cut at the playlist's keyframe times (`-segment_times`, `-segment_start_number n`),
+  a restart seeking to its keyframe with `-copypriorss 0`. Each run is its own process group (a Job object on
+  Windows; `Pdeathsig` on Linux) and is killed with its children 60 s after the session's last request ends, on
+  revoke, on session expiry and when the worker stops. The subtitle extraction is a second, short run killed the
+  same way. A failed run's error keeps the last lines of ffmpeg's stderr, paths stripped.
+- A session is refused 409 `unknown_facts` for a duration over 48 h, and for a remux whose keyframes ffprobe cannot
+  read within 2 minutes.
 - Files live in `<cache>/hls/<internal id>/` (never the token): `<cache>` is the first `CACHE_DIRECTORY` entry
-  (systemd) else `<state dir>/cache`; `hls` is emptied when the first session of a pairing opens. Segments more than
-  2 minutes (20 segments) behind the playhead are deleted; a session's files are capped at 2 GiB, past which the run
-  is stopped and restarted when the player reaches the end of what is on disk. An idle session's directory is removed.
+  (systemd) else `<state dir>/cache`; `hls` is emptied when a pairing's server starts, after the previous server was
+  closed. Segments more than 2 minutes (20 segments) behind the playhead are deleted; a session's files are capped at
+  2 GiB, past which the run is stopped and restarted when the player reaches the end of what is on disk, and all
+  sessions together at 8 GiB, past which the largest sessions stop their runs and drop what is ahead of the
+  playhead. An idle session's directory is removed.
+- The encoder follows the backend's rule: of the passing encoders for the codec, only those that keep up
+  (`fps_1080p * min(4, (1080/height)^2) >= 1.5 * frame_rate`, 30 when unknown) and, without a known frame rate, none
+  of the fixed-GOP families (videotoolbox, qsv, nvenc, v4l2m2m); hardware first, then libx264.
 - Concurrent video transcodes (`play.video.codec` not `copy`): 3 with a passing hardware encoder, 1 with libx264 only,
   none without an encoder. A remux or an audio-only conversion takes no slot. A transcode holds its slot from the session
   answer until it idles; it takes one again on its next segment request.

@@ -18,7 +18,7 @@ const probeEntries = "format=duration,format_name,bit_rate" +
 	":stream=index,codec_type,codec_name,profile,width,height,pix_fmt,color_transfer," +
 	"avg_frame_rate,r_frame_rate,channels" +
 	":stream_tags=language" +
-	":stream_disposition=default,forced" +
+	":stream_disposition=default,forced,attached_pic" +
 	":stream_side_data=side_data_type"
 
 // doviSideData is ffmpeg's name for the Dolby Vision configuration record.
@@ -146,8 +146,9 @@ type ffprobeStream struct {
 		Language string `json:"language"`
 	} `json:"tags"`
 	Disposition struct {
-		Default int `json:"default"`
-		Forced  int `json:"forced"`
+		Default     int `json:"default"`
+		Forced      int `json:"forced"`
+		AttachedPic int `json:"attached_pic"`
 	} `json:"disposition"`
 	SideDataList []struct {
 		SideDataType string `json:"side_data_type"`
@@ -193,8 +194,10 @@ func parseFacts(raw []byte) (*Facts, error) {
 
 	for _, stream := range decoded.Streams {
 		switch {
-		// VideoRange is set by the first video stream, whatever its codec.
-		case stream.CodecType == "video" && facts.VideoRange == "":
+		// VideoRange is set by the first video stream, whatever its codec,
+		// that is not an attached picture (cover art): the stream a session
+		// maps as 0:V:0.
+		case stream.CodecType == "video" && stream.Disposition.AttachedPic == 0 && facts.VideoRange == "":
 			readVideo(facts, stream)
 		case stream.CodecType == "audio":
 			facts.AudioCodecs = append(facts.AudioCodecs, stream.CodecName)

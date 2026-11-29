@@ -54,7 +54,7 @@ Put overrides in `deploy/docker/.env`: `MEDIA_DIR` (host folder mounted read-onl
 
 ### Hardware acceleration
 
-When a file needs a video transcode, the worker uses a hardware encoder only if one passes a test encode at startup; without one it remuxes and converts audio, and falls back to software video at a lower session cap.
+When a file needs a video transcode, the worker uses a hardware encoder only if one passes a test encode at startup and runs fast enough for the file; without one it remuxes and converts audio, and falls back to software video at a lower session cap. A remux reads the file's keyframes when playback starts, so its segments match the source exactly; on a very large file on a slow disk that read can take up to two minutes.
 
 - **Docker (Linux host with an Intel or AMD GPU):** pass the render device and join the host's render group. With `docker run` add `--device /dev/dri:/dev/dri --group-add "$(getent group render | cut -d: -f3)"`; in `deploy/docker/compose.yaml` uncomment `devices` and `group_add` and put the group id there. The amd64 image carries the Intel iHD driver (QuickSync and VAAPI) and Mesa's VAAPI drivers; the arm64 image carries Mesa's only.
 - **Linux service:** `install` writes the `render` and `video` groups (those that exist on the host) into the unit as supplementary groups, so `/dev/dri` is readable with no extra step. The host needs its GPU's VA-API driver (`intel-media-va-driver` or `mesa-va-drivers`) and an ffmpeg built with VAAPI.

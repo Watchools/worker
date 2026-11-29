@@ -15,7 +15,8 @@ import (
 // anything it started, when the job is terminated or its last handle closes,
 // which a crash of the worker does too. Windows has no fd passing: ffmpeg
 // opens the verified path given in args, so input is not handed over. Its
-// output is discarded: the LAN server writes no log line.
+// stdout is discarded and the tail of its stderr goes into a failed exit's
+// error: the LAN server writes no log line.
 func startFFmpeg(args []string, _ *os.File) (Process, error) {
 	// 1. The job, set to kill its processes when it closes.
 	job, err := windows.CreateJobObject(nil, nil)
@@ -39,7 +40,11 @@ func startFFmpeg(args []string, _ *os.File) (Process, error) {
 	}
 
 	// 2. Start ffmpeg and put it in the job.
+	stderr := newStderrTail()
+
 	command := exec.Command("ffmpeg", args...)
+	command.Stderr = stderr
+
 	if err := command.Start(); err != nil {
 		_ = windows.CloseHandle(job)
 
@@ -60,7 +65,7 @@ func startFFmpeg(args []string, _ *os.File) (Process, error) {
 		_ = windows.TerminateJobObject(job, 1)
 	}, func() {
 		_ = windows.CloseHandle(job)
-	}), nil
+	}, stderr), nil
 }
 
 func assign(job windows.Handle, pid int) error {

@@ -585,9 +585,12 @@ func (r *Runner) savePairing(pairing cloud.Pairing) error {
 
 // activate builds the LAN server of the current pairing with a new Index
 // and a new Verifier, so no entry and no spent jti of an earlier pairing
-// carries over, and swaps it in for the next request. The new pairing has
-// not had the folder tree yet.
+// carries over, and swaps it in for the next request. The server it replaces
+// is closed first, so its sessions end and its ffmpeg runs are killed
+// before the new server's transcode manager empties the shared cache. The
+// new pairing has not had the folder tree yet.
 func (r *Runner) activate() {
+	r.closeServer()
 	r.trust.set(r.state.CloudKeys, r.state.ClockOffset)
 	r.index = scan.NewIndex()
 	r.scans = map[string][]scan.Item{}

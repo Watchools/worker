@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -439,6 +440,29 @@ func TestParseFactsReadsTheFrameRate(t *testing.T) {
 		if got.FrameRate != want {
 			t.Errorf("frame rate of %s = %v, want %v", rates, got.FrameRate, want)
 		}
+	}
+}
+
+// TestParseFactsSkipsAnAttachedPicture holds the video facts to the stream
+// ffmpeg maps as 0:V:0: cover art stored as an mjpeg stream ahead of the film
+// is no video.
+func TestParseFactsSkipsAnAttachedPicture(t *testing.T) {
+	got, err := parseFacts([]byte(`{"streams": [
+		{"index": 0, "codec_type": "video", "codec_name": "mjpeg", "width": 600, "height": 900,
+			"disposition": {"attached_pic": 1}},
+		{"index": 1, "codec_type": "video", "codec_name": "hevc", "width": 3840, "height": 2160,
+			"avg_frame_rate": "24000/1001", "disposition": {"attached_pic": 0}}
+	], "format": {}}`))
+	if err != nil {
+		t.Fatalf("parseFacts: %v", err)
+	}
+
+	if got.VideoCodec != "hevc" || got.Width != 3840 || got.FrameRate != 23.976 {
+		t.Fatalf("video = %s %dpx at %v fps, want the hevc film", got.VideoCodec, got.Width, got.FrameRate)
+	}
+
+	if !strings.Contains(probeEntries, "attached_pic") {
+		t.Fatalf("probeEntries %q do not ask for attached_pic", probeEntries)
 	}
 }
 

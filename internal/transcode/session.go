@@ -1,6 +1,8 @@
 package transcode
 
 import (
+	"bytes"
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -31,21 +33,29 @@ const (
 	// cacheDir is the directory below the cache root the manager owns.
 	cacheDir = "hls"
 	// keepBehind is how many segments behind the playhead stay on disk: two
-	// minutes, enough for a short rewind without a new run.
+	// minutes of an encode, enough for a short rewind without a new run.
 	keepBehind = 120 / SegmentSeconds
 	// aheadLimit is how many segments past the encoder a request may be
-	// before the run restarts at it (24 s, what ffmpeg reaches before a
-	// fresh run would).
+	// before the run restarts at it (24 s of an encode, what ffmpeg reaches
+	// before a fresh run would).
 	aheadLimit = 4
 	// maxSessionBytes caps one session's files; a run past it is stopped
 	// and restarted when the player gets there.
 	maxSessionBytes = 2 << 30
+	// maxTotalBytes caps the files of every session together, so many
+	// remuxes, which take no transcode slot, cannot fill the disk.
+	maxTotalBytes = 8 << 30
 
 	hardwareSlots = 3
 	softwareSlots = 1
 
 	sweepEvery = time.Second
 	idBytes    = 16
+
+	// stderrLines and stderrLineBytes bound what a failed run's error keeps
+	// of ffmpeg's stderr.
+	stderrLines     = 4
+	stderrLineBytes = 240
 )
 
 // pollEvery is how often a request waiting for a file looks again.
@@ -55,12 +65,13 @@ var (
 	// ErrBusy means every video transcode slot of this worker is taken.
 	ErrBusy = errors.New("transcode: busy")
 	// ErrNoSegment means the session has no such file: a segment past the
-	// end, an unlisted subtitle, or one the encode ended before.
+	// end, an unlisted subtitle, or one a run that started for it ended
+	// without writing.
 	ErrNoSegment = errors.New("transcode: no such segment")
 	// ErrEnded means the session was closed.
 	ErrEnded = errors.New("transcode: session ended")
 	// ErrFailed means ffmpeg could not start or exited with an error before
-	// writing what was asked for.
+	// writing what was asked for; the error carries its last stderr lines.
 	ErrFailed = errors.New("transcode: ffmpeg failed")
 )
 
@@ -88,8 +99,9 @@ type execProcess struct {
 }
 
 // supervise waits for command and runs release (may be nil) once it exited;
-// kill ends the process tree.
-func supervise(command *exec.Cmd, kill func(), release func()) *execProcess {
+// kill ends the process tree. A failed exit carries the tail of stderr,
+// which must be the command's Stderr.
+func supervise(command *exec.Cmd, kill func(), release func(), stderr *stderrTail) *execProcess {
 	process := &execProcess{
 		done: make(chan struct{}),
 		kill: kill,
@@ -106,6 +118,10 @@ func supervise(command *exec.Cmd, kill func(), release func()) *execProcess {
 		}
 
 		process.mu.Unlock()
+
+		if err != nil {
+			err = fmt.Errorf("%w%s", err, stderr.suffix())
+		}
 
 		process.err = err
 		close(process.done)
@@ -134,6 +150,86 @@ func (p *execProcess) Kill() {
 	<-p.done
 }
 
+// stderrTail is an io.Writer that keeps the last stderrLines lines written
+// to it, each cut to stderrLineBytes. It is safe for concurrent use.
+type stderrTail struct {
+	mu      sync.Mutex
+	lines   []string
+	partial []byte
+}
+
+func newStderrTail() *stderrTail {
+	return &stderrTail{}
+}
+
+func (t *stderrTail) Write(p []byte) (int, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	t.partial = append(t.partial, p...)
+
+	for {
+		line, rest, found := bytes.Cut(t.partial, []byte("\n"))
+		if !found {
+			break
+		}
+
+		t.keep(string(line))
+		t.partial = rest
+	}
+
+	// A line without an end is cut rather than kept growing.
+	if len(t.partial) > stderrLineBytes {
+		t.keep(string(t.partial))
+		t.partial = nil
+	}
+
+	return len(p), nil
+}
+
+// keep adds line, its paths stripped so an error never names a file. mu is
+// held.
+func (t *stderrTail) keep(line string) {
+	words := strings.Fields(line)
+	if len(words) == 0 {
+		return
+	}
+
+	for i, word := range words {
+		if strings.ContainsAny(word, `/\`) {
+			words[i] = "<path>"
+		}
+	}
+
+	stripped := strings.Join(words, " ")
+	if len(stripped) > stderrLineBytes {
+		stripped = stripped[:stderrLineBytes]
+	}
+
+	t.lines = append(t.lines, stripped)
+	if len(t.lines) > stderrLines {
+		t.lines = t.lines[len(t.lines)-stderrLines:]
+	}
+}
+
+// suffix is ": <line> | <line>" of what stderr said last, empty when it said
+// nothing.
+func (t *stderrTail) suffix() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	lines := slices.Clone(t.lines)
+	if len(t.partial) > 0 {
+		lines = append(lines, strings.TrimSpace(string(t.partial)))
+	}
+
+	if len(lines) == 0 {
+		return ""
+	}
+
+	return ": " + strings.Join(lines, " | ")
+}
+
 // Starter starts ffmpeg with args. input is the item file opened by the
 // caller; off Windows it becomes the child's fd 3 (UnixInput). The caller
 // closes input after Starter returns.
@@ -145,10 +241,13 @@ type Config struct {
 	// decide which video transcodes run and how many at once.
 	Encoders []capability.Encoder
 	// CacheRoot is the directory the manager writes below, in its own hls
-	// subdirectory, which it empties on first use.
+	// subdirectory, which NewManager empties.
 	CacheRoot string
 	// Start runs ffmpeg; nil runs the ffmpeg on PATH.
 	Start Starter
+	// Keyframes reads an item's keyframes for a remux; nil runs the ffprobe
+	// on PATH.
+	Keyframes KeyframeReader
 	// Now is the clock of idle and expiry; nil is time.Now.
 	Now func() time.Time
 }
@@ -157,14 +256,19 @@ type Config struct {
 // directory, the video transcode slots and the sweep that stops idle, expired
 // and oversized runs. It is safe for concurrent use.
 type Manager struct {
-	encoders []capability.Encoder
-	dir      string
-	start    Starter
-	now      func() time.Time
+	encoders  []capability.Encoder
+	dir       string
+	start     Starter
+	keyframes KeyframeReader
+	now       func() time.Time
 	// slots is the number of video transcodes that may run at once: 3 with a
 	// hardware encoder, 1 with libx264 alone, 0 without an encoder.
-	slots    int
-	maxBytes int64
+	slots         int
+	maxBytes      int64
+	maxTotalBytes int64
+	// clearErr is why the cache directory could not be emptied; every Open
+	// fails with it.
+	clearErr error
 
 	mu       sync.Mutex
 	root     *os.Root
@@ -174,25 +278,36 @@ type Manager struct {
 	sweeping bool
 }
 
-// NewManager builds the Manager for config. It touches no file until the
-// first Open.
+// NewManager builds the Manager for config and empties its cache directory,
+// since no session survives a restart and a crash leaves its files behind.
+// A cache that cannot be emptied fails every Open.
 func NewManager(config Config) *Manager {
 	m := &Manager{
-		encoders: config.Encoders,
-		dir:      filepath.Join(config.CacheRoot, cacheDir),
-		start:    config.Start,
-		now:      config.Now,
-		slots:    slotsFor(config.Encoders),
-		maxBytes: maxSessionBytes,
-		sessions: map[string]*Session{},
+		encoders:      config.Encoders,
+		dir:           filepath.Join(config.CacheRoot, cacheDir),
+		start:         config.Start,
+		keyframes:     config.Keyframes,
+		now:           config.Now,
+		slots:         slotsFor(config.Encoders),
+		maxBytes:      maxSessionBytes,
+		maxTotalBytes: maxTotalBytes,
+		sessions:      map[string]*Session{},
 	}
 
 	if m.start == nil {
 		m.start = startFFmpeg
 	}
 
+	if m.keyframes == nil {
+		m.keyframes = readKeyframes
+	}
+
 	if m.now == nil {
 		m.now = time.Now
+	}
+
+	if err := os.RemoveAll(m.dir); err != nil {
+		m.clearErr = fmt.Errorf("clear cache %s: %w", m.dir, err)
 	}
 
 	return m
@@ -222,12 +337,14 @@ type Params struct {
 	Expires time.Time
 }
 
-// Open checks that params can play and opens a session for it. Nothing runs
-// until the first request. It fails with ErrUnknownFacts, ErrInvalidSpec or
-// ErrNoEncoder for a play this item or machine cannot produce, ErrBusy when a
-// video transcode finds no free slot, and ErrEnded after Close.
-func (m *Manager) Open(params Params) (*Session, error) {
-	// 1. Refuse what cannot run before taking anything.
+// Open checks that params can play and opens a session for it. A remux reads
+// the item's keyframes first, within ctx and keyframeTimeout; nothing else
+// runs until the first request. It fails with ErrUnknownFacts, ErrInvalidSpec
+// or ErrNoEncoder for a play this item or machine cannot produce (keyframes
+// that cannot be read included), ErrBusy when a video transcode finds no free
+// slot, and ErrEnded after Close.
+func (m *Manager) Open(ctx context.Context, params Params) (*Session, error) {
+	// 1. Refuse what cannot run before reading the file.
 	if params.Facts == nil {
 		return nil, fmt.Errorf("%w: no facts", ErrUnknownFacts)
 	}
@@ -241,18 +358,26 @@ func (m *Manager) Open(params Params) (*Session, error) {
 
 	var encoder capability.Encoder
 	if spec.Mode == ModeTranscode {
-		if encoder, err = ChooseEncoder(spec.Video.Codec, m.encoders); err != nil {
+		encoder, err = ChooseEncoder(spec.Video.Codec, spec.Video.Height, facts.FrameRate, m.encoders)
+		if err != nil {
 			return nil, err
 		}
 	}
 
-	if _, err := Args(spec, facts, encoder, UnixInput, 0, m.dir); err != nil {
+	timeline, err := GridTimeline(facts.Duration)
+	if err != nil {
 		return nil, err
 	}
 
-	media, err := MediaPlaylist(spec.Segment, facts.Duration)
-	if err != nil {
+	if _, err := Args(spec, facts, encoder, timeline, UnixInput, 0, m.dir); err != nil {
 		return nil, err
+	}
+
+	// 2. A copied stream can only be cut on its own keyframes.
+	if spec.Mode == ModeRemux {
+		if timeline, err = m.keyframeTimeline(ctx, params.Open, facts.Duration); err != nil {
+			return nil, err
+		}
 	}
 
 	session := &Session{
@@ -263,16 +388,15 @@ func (m *Manager) Open(params Params) (*Session, error) {
 		encoder:     encoder,
 		open:        params.Open,
 		expires:     params.Expires,
-		count:       SegmentCount(facts.Duration),
+		timeline:    timeline,
 		extension:   segmentExtension(spec.Segment),
 		master:      MasterPlaylist(spec, facts),
-		media:       media,
+		media:       MediaPlaylist(spec.Segment, timeline),
 		subtitles:   textSubtitles(facts, params.Play.Subs),
 		lastRequest: m.now(),
-		extracts:    map[int]*run{},
 	}
 
-	// 2. Register it, holding a slot from the start for a video transcode.
+	// 3. Register it, holding a slot from the start for a video transcode.
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -295,7 +419,7 @@ func (m *Manager) Open(params Params) (*Session, error) {
 
 	m.sessions[session.id] = session
 
-	// 3. The sweep runs while any session is open.
+	// 4. The sweep runs while any session is open.
 	if !m.sweeping {
 		m.sweeping = true
 
@@ -303,6 +427,29 @@ func (m *Manager) Open(params Params) (*Session, error) {
 	}
 
 	return session, nil
+}
+
+// keyframeTimeline reads the item's keyframes and groups them into segments.
+func (m *Manager) keyframeTimeline(
+	ctx context.Context,
+	open func() (*os.File, string, error),
+	duration float64,
+) (Timeline, error) {
+	ctx, cancel := context.WithTimeout(ctx, keyframeTimeout)
+	defer cancel()
+
+	input, path, err := open()
+	if err != nil {
+		return Timeline{}, fmt.Errorf("%w: open for keyframes: %w", ErrUnknownFacts, err)
+	}
+	defer input.Close()
+
+	keyframes, err := m.keyframes(ctx, input, path)
+	if err != nil {
+		return Timeline{}, fmt.Errorf("%w: %w", ErrUnknownFacts, err)
+	}
+
+	return KeyframeTimeline(keyframes, duration)
 }
 
 // Close ends every session, killing its ffmpeg, and refuses new ones. It is
@@ -326,16 +473,15 @@ func (m *Manager) Close() {
 	}
 }
 
-// prepare empties the cache directory on first use, since no session
-// survives a restart, and opens it as the root every session file is reached
-// through. m.mu is held.
+// prepare creates the cache directory NewManager emptied and opens it as the
+// root every session file is reached through. m.mu is held.
 func (m *Manager) prepare() error {
 	if m.root != nil {
 		return nil
 	}
 
-	if err := os.RemoveAll(m.dir); err != nil {
-		return fmt.Errorf("clear cache %s: %w", m.dir, err)
+	if m.clearErr != nil {
+		return m.clearErr
 	}
 
 	if err := os.MkdirAll(m.dir, 0o700); err != nil {
@@ -391,8 +537,8 @@ func (m *Manager) reap() {
 	}
 }
 
-// sweep closes expired sessions, stops idle ones and trims the rest; it
-// reports whether any session is left.
+// sweep closes expired sessions, stops idle ones, trims the rest and holds
+// them all under the total cap; it reports whether any session is left.
 func (m *Manager) sweep() bool {
 	m.mu.Lock()
 	open := slices.Collect(maps.Values(m.sessions))
@@ -402,6 +548,8 @@ func (m *Manager) sweep() bool {
 	for _, session := range open {
 		session.sweep(now)
 	}
+
+	m.capTotal(open)
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -413,6 +561,35 @@ func (m *Manager) sweep() bool {
 	}
 
 	return true
+}
+
+// capTotal sheds the largest sessions first until every session's files
+// together fit maxTotalBytes.
+func (m *Manager) capTotal(open []*Session) {
+	sizes := map[*Session]int64{}
+
+	var total int64
+
+	for _, session := range open {
+		sizes[session] = session.bytes()
+		total += sizes[session]
+	}
+
+	if total <= m.maxTotalBytes {
+		return
+	}
+
+	slices.SortFunc(open, func(a, b *Session) int {
+		return cmp.Compare(sizes[b], sizes[a])
+	})
+
+	for _, session := range open {
+		if total <= m.maxTotalBytes {
+			return
+		}
+
+		total -= session.shed()
+	}
 }
 
 // Session is one HLS rendition of one item, written by at most one ffmpeg
@@ -428,7 +605,7 @@ type Session struct {
 	encoder   capability.Encoder
 	open      func() (*os.File, string, error)
 	expires   time.Time
-	count     int
+	timeline  Timeline
 	extension string
 	master    string
 	media     string
@@ -440,9 +617,10 @@ type Session struct {
 	slot bool
 	// hasDir is set while the session directory may exist.
 	hasDir bool
-	// run is the last HLS run; extracts the subtitle runs by stream index.
+	// run is the last HLS run; extract the last subtitle run, which writes
+	// every subtitle of the session at once.
 	run         *run
-	extracts    map[int]*run
+	extract     *run
 	playhead    int
 	lastRequest time.Time
 	inflight    int
@@ -453,14 +631,25 @@ type run struct {
 	proc  Process
 	start int
 	// settled is set once the exit was accounted for; killed and failed say
-	// how it ended. A run neither killed nor failed wrote to the end.
+	// how it ended, err why it failed. A run neither killed nor failed wrote
+	// to the end.
 	settled bool
 	killed  bool
 	failed  bool
+	err     error
 }
 
 func (r *run) live() bool {
 	return r != nil && !r.settled
+}
+
+// failure is the ErrFailed answer for a failed run, with ffmpeg's reason.
+func (r *run) failure() error {
+	if r.err == nil {
+		return ErrFailed
+	}
+
+	return fmt.Errorf("%w: %w", ErrFailed, r.err)
 }
 
 // Master is the master playlist.
@@ -486,22 +675,25 @@ func (s *Session) Subtitles() []scan.SubtitleStream {
 }
 
 // Segment returns segment n, opened for reading, once it is complete. It
-// starts or restarts the run when n is not on disk and the encoder is not
-// about to write it, and waits otherwise until ctx ends. It fails with
-// ErrNoSegment past the end, ErrBusy when a restart finds no transcode slot,
-// ErrFailed when ffmpeg failed, ErrEnded once the session closed.
+// waits while the live encoder is writing n or is at most aheadLimit
+// segments short of it, and otherwise (re)starts the run at n: nothing runs,
+// n is too far ahead, or n is missing from disk behind the encoder or after
+// a run that ended (trimmed, or removed by an idle stop). It fails with
+// ErrNoSegment past the end or when its own run ended without n, ErrBusy
+// when a restart finds no transcode slot or another request replaced its
+// run, ErrFailed when ffmpeg failed, and ErrEnded once the session closed.
 func (s *Session) Segment(ctx context.Context, n int) (*os.File, error) {
-	if n < 0 || n >= s.count {
+	if n < 0 || n >= s.timeline.Count() {
 		return nil, ErrNoSegment
 	}
 
 	s.begin(n)
 	defer s.end()
 
-	started := false
+	var mine *run
 
 	return s.await(ctx, func() (*os.File, bool, error) {
-		return s.segmentStep(n, &started)
+		return s.segmentStep(n, &mine)
 	})
 }
 
@@ -516,15 +708,16 @@ func (s *Session) Init(ctx context.Context) (*os.File, error) {
 	s.begin(-1)
 	defer s.end()
 
-	started := false
+	var mine *run
 
 	return s.await(ctx, func() (*os.File, bool, error) {
-		return s.initStep(&started)
+		return s.initStep(&mine)
 	})
 }
 
-// Subtitle returns the i-th of Subtitles as WebVTT, extracted by one ffmpeg
-// run on the first request and kept for the next ones.
+// Subtitle returns the i-th of Subtitles as WebVTT. The first request starts
+// one ffmpeg run that extracts every subtitle of the session; the files are
+// kept for the next requests until the session stops.
 func (s *Session) Subtitle(ctx context.Context, i int) (*os.File, error) {
 	if i < 0 || i >= len(s.subtitles) {
 		return nil, ErrNoSegment
@@ -535,10 +728,10 @@ func (s *Session) Subtitle(ctx context.Context, i int) (*os.File, error) {
 	s.begin(-1)
 	defer s.end()
 
-	started := false
+	var mine *run
 
 	return s.await(ctx, func() (*os.File, bool, error) {
-		return s.subtitleStep(index, &started)
+		return s.subtitleStep(index, &mine)
 	})
 }
 
@@ -602,8 +795,9 @@ func (s *Session) end() {
 	s.lastRequest = s.m.now()
 }
 
-// segmentStep hands out segment n, or says to wait, or (re)starts the run.
-func (s *Session) segmentStep(n int, started *bool) (*os.File, bool, error) {
+// segmentStep hands out segment n, or says to wait, or (re)starts the run;
+// mine is the run this request started, nil until it starts one.
+func (s *Session) segmentStep(n int, mine **run) (*os.File, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -621,41 +815,43 @@ func (s *Session) segmentStep(n int, started *bool) (*os.File, bool, error) {
 		return file, false, err
 	}
 
-	// 2. The encoder is on its way to n.
-	if writing && n <= s.frontier(current)+aheadLimit {
-		return nil, true, nil
+	// 2. The encoder is writing n or is on its way to it. Below its frontier
+	// a missing n was trimmed and will not come back by waiting.
+	if writing {
+		if frontier := s.frontier(current); n >= frontier && n <= frontier+aheadLimit {
+			return nil, true, nil
+		}
 	}
 
-	// 3. A run that got past n's start and ended cleanly will not write it.
-	if !current.live() && current != nil && !current.killed && n >= current.start {
-		if current.failed {
-			if *started {
-				return nil, false, ErrFailed
-			}
-		} else {
+	// 3. This request's own run will not write n. A request whose run another
+	// request replaced gives way rather than restart again, so two requests
+	// far apart cannot kill each other's run forever.
+	if *mine != nil {
+		switch {
+		case current != *mine || current.live():
+			return nil, false, ErrBusy
+		case current.failed:
+			return nil, false, current.failure()
+		default:
 			return nil, false, ErrNoSegment
 		}
 	}
 
-	// 4. Behind the encoder, too far ahead of it, or nothing running. A
-	// request whose own run another request replaced gives way rather than
-	// restart again, so two requests far apart cannot kill each other's run
-	// forever.
-	if *started {
-		return nil, false, ErrBusy
-	}
-
-	*started = true
-	if err := s.startLocked(n); err != nil {
+	// 4. Nothing running, too far ahead, or missing behind the encoder or
+	// after a run that ended: start at n.
+	started, err := s.startLocked(n)
+	if err != nil {
 		return nil, false, err
 	}
+
+	*mine = started
 
 	return nil, true, nil
 }
 
 // initStep hands out init.mp4 once the segment after the run's first exists
 // (ffmpeg has finished the init by then), or once the run ended.
-func (s *Session) initStep(started *bool) (*os.File, bool, error) {
+func (s *Session) initStep(mine **run) (*os.File, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -674,21 +870,30 @@ func (s *Session) initStep(started *bool) (*os.File, bool, error) {
 		return nil, true, nil
 	}
 
-	if *started {
-		return nil, false, ErrFailed
+	if *mine != nil {
+		switch {
+		case current != *mine:
+			return nil, false, ErrBusy
+		case current.failed:
+			return nil, false, current.failure()
+		default:
+			return nil, false, ErrNoSegment
+		}
 	}
 
-	*started = true
-	if err := s.startLocked(s.playhead); err != nil {
+	started, err := s.startLocked(s.playhead)
+	if err != nil {
 		return nil, false, err
 	}
+
+	*mine = started
 
 	return nil, true, nil
 }
 
-// subtitleStep hands out the extracted subtitle, waits for its run, or
-// starts it.
-func (s *Session) subtitleStep(index int, started *bool) (*os.File, bool, error) {
+// subtitleStep hands out the extracted subtitle stream index, waits for the
+// extraction, or starts it.
+func (s *Session) subtitleStep(index int, mine **run) (*os.File, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -702,30 +907,35 @@ func (s *Session) subtitleStep(index int, started *bool) (*os.File, bool, error)
 		return file, false, err
 	}
 
-	extract := s.extracts[index]
-	if extract.live() {
+	if s.extract.live() {
 		return nil, true, nil
 	}
 
-	if *started {
-		return nil, false, ErrFailed
+	if *mine != nil {
+		if s.extract == *mine && s.extract.failed {
+			return nil, false, s.extract.failure()
+		}
+
+		return nil, false, ErrNoSegment
 	}
 
-	*started = true
-	if err := s.extractLocked(index); err != nil {
+	started, err := s.extractLocked()
+	if err != nil {
 		return nil, false, err
 	}
+
+	*mine = started
 
 	return nil, true, nil
 }
 
 // startLocked starts the HLS run at segment n in place of the current one.
-func (s *Session) startLocked(n int) error {
+func (s *Session) startLocked(n int) (*run, error) {
 	// 1. A video transcode runs only on a slot; an idle session gave its
 	// own back.
 	if s.spec.Mode == ModeTranscode && !s.slot {
 		if !s.m.acquire() {
-			return ErrBusy
+			return nil, ErrBusy
 		}
 
 		s.slot = true
@@ -737,7 +947,7 @@ func (s *Session) startLocked(n int) error {
 	// 3. From n on the run writes afresh; an earlier run's files there could
 	// be from another seek and would pass for complete.
 	if err := s.ensureDir(); err != nil {
-		return err
+		return nil, err
 	}
 
 	for _, at := range s.segments() {
@@ -752,18 +962,18 @@ func (s *Session) startLocked(n int) error {
 	// 4. Start on the item opened confined to its root.
 	input, path, err := s.open()
 	if err != nil {
-		return fmt.Errorf("%w: %w", ErrNoSegment, err)
+		return nil, fmt.Errorf("%w: %w", ErrNoSegment, err)
 	}
 	defer input.Close()
 
-	args, err := Args(s.spec, s.facts, s.encoder, Input(runtime.GOOS, path), n, s.dirPath())
+	args, err := Args(s.spec, s.facts, s.encoder, s.timeline, Input(runtime.GOOS, path), n, s.dirPath())
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	proc, err := s.m.start(args, input)
 	if err != nil {
-		return fmt.Errorf("%w: %w", ErrFailed, err)
+		return nil, fmt.Errorf("%w: %w", ErrFailed, err)
 	}
 
 	started := &run{
@@ -774,41 +984,47 @@ func (s *Session) startLocked(n int) error {
 
 	go s.watch(started)
 
-	return nil
+	return started, nil
 }
 
-// extractLocked starts the WebVTT extraction of subtitle stream index. ffmpeg
-// writes a part file that is renamed once it exits cleanly, so a reader never
-// sees a half-written subtitle.
-func (s *Session) extractLocked(index int) error {
+// extractLocked starts the WebVTT extraction of every subtitle of the
+// session in one read of the item. ffmpeg writes part files that are renamed
+// once it exits cleanly, so a reader never sees a half-written subtitle.
+func (s *Session) extractLocked() (*run, error) {
 	if err := s.ensureDir(); err != nil {
-		return err
+		return nil, err
 	}
 
 	input, path, err := s.open()
 	if err != nil {
-		return fmt.Errorf("%w: %w", ErrNoSegment, err)
+		return nil, fmt.Errorf("%w: %w", ErrNoSegment, err)
 	}
 	defer input.Close()
 
-	part := filepath.Join(s.dirPath(), partName(index))
+	outputs := []SubtitleOutput{}
+	for _, stream := range s.subtitles {
+		outputs = append(outputs, SubtitleOutput{
+			Index: stream.Index,
+			File:  filepath.Join(s.dirPath(), partName(stream.Index)),
+		})
+	}
 
-	args, err := SubtitleArgs(s.facts, Input(runtime.GOOS, path), index, part)
+	args, err := SubtitleArgs(s.facts, Input(runtime.GOOS, path), outputs)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	proc, err := s.m.start(args, input)
 	if err != nil {
-		return fmt.Errorf("%w: %w", ErrFailed, err)
+		return nil, fmt.Errorf("%w: %w", ErrFailed, err)
 	}
 
 	extract := &run{proc: proc}
-	s.extracts[index] = extract
+	s.extract = extract
 
-	go s.watchExtract(index, extract)
+	go s.watchExtract(extract)
 
-	return nil
+	return extract, nil
 }
 
 // watch accounts for the run's exit unless a kill already did.
@@ -819,11 +1035,12 @@ func (s *Session) watch(r *run) {
 	defer s.mu.Unlock()
 
 	if !r.settled {
-		s.settleLocked(r, r.proc.Err() != nil)
+		s.settleLocked(r, r.proc.Err())
 	}
 }
 
-func (s *Session) watchExtract(index int, r *run) {
+// watchExtract renames every part file once the extraction exited cleanly.
+func (s *Session) watchExtract(r *run) {
 	<-r.proc.Done()
 
 	s.mu.Lock()
@@ -834,18 +1051,26 @@ func (s *Session) watchExtract(index int, r *run) {
 	}
 
 	r.settled = true
-	r.failed = r.proc.Err() != nil
+	r.err = r.proc.Err()
 
-	if !r.failed && s.m.root.Rename(s.inDir(partName(index)), s.inDir(subtitleName(index))) != nil {
-		r.failed = true
+	for _, stream := range s.subtitles {
+		if r.err != nil {
+			break
+		}
+
+		r.err = s.m.root.Rename(s.inDir(partName(stream.Index)), s.inDir(subtitleName(stream.Index)))
 	}
+
+	r.failed = r.err != nil
 }
 
-// settleLocked records how r ended. A run that did not finish cleanly may
-// have been writing its last segment, which goes.
-func (s *Session) settleLocked(r *run, failed bool) {
+// settleLocked records how r ended (err nil for a clean exit or a kill). A
+// run that did not finish cleanly may have been writing its last segment,
+// which goes.
+func (s *Session) settleLocked(r *run, err error) {
 	r.settled = true
-	r.failed = failed
+	r.err = err
+	r.failed = err != nil
 
 	if !r.killed && !r.failed {
 		return
@@ -864,22 +1089,20 @@ func (s *Session) killRunLocked() {
 
 	s.run.killed = true
 	s.run.proc.Kill()
-	s.settleLocked(s.run, false)
+	s.settleLocked(s.run, nil)
 }
 
 // stopLocked kills every run, gives back the slot and removes the files.
 func (s *Session) stopLocked() {
 	s.killRunLocked()
 
-	for _, extract := range s.extracts {
-		if extract.live() {
-			extract.killed = true
-			extract.proc.Kill()
-			extract.settled = true
-		}
+	if s.extract.live() {
+		s.extract.killed = true
+		s.extract.proc.Kill()
+		s.extract.settled = true
 	}
 
-	clear(s.extracts)
+	s.extract = nil
 
 	if s.slot {
 		s.slot = false
@@ -939,6 +1162,41 @@ func (s *Session) trimLocked() {
 	}
 }
 
+// bytes is the size of the session's files.
+func (s *Session) bytes() int64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if !s.hasDir {
+		return 0
+	}
+
+	return s.size()
+}
+
+// shed stops the run and drops the segments past the playhead, which a new
+// run writes again when the player gets there, and reports the bytes freed.
+func (s *Session) shed() int64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.closed || !s.hasDir {
+		return 0
+	}
+
+	before := s.size()
+
+	s.killRunLocked()
+
+	for _, n := range s.segments() {
+		if n > s.playhead {
+			s.remove(s.segmentName(n))
+		}
+	}
+
+	return before - s.size()
+}
+
 // frontier is the highest segment r has on disk, r.start-1 when none.
 func (s *Session) frontier(r *run) int {
 	highest := r.start - 1
@@ -967,7 +1225,7 @@ func (s *Session) segments() []int {
 			continue
 		}
 
-		if n, err := strconv.Atoi(raw); err == nil && strconv.Itoa(n) == raw {
+		if n, ok := ParseIndex(raw); ok {
 			numbers = append(numbers, n)
 		}
 	}
@@ -1066,6 +1324,18 @@ func subtitleName(index int) string {
 
 func partName(index int) string {
 	return "sub" + strconv.Itoa(index) + ".part"
+}
+
+// ParseIndex parses raw as a non-negative integer in canonical decimal form
+// only, so "01", "+1", "-0" and "1 " name nothing. It is the one parse of a
+// number taken from a request or a file name.
+func ParseIndex(raw string) (int, bool) {
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < 0 || strconv.Itoa(n) != raw {
+		return 0, false
+	}
+
+	return n, true
 }
 
 // specOf maps a stream grant's play onto a Spec. The mode follows the video

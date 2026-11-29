@@ -13,6 +13,12 @@ func TestMasterPlaylistListsOneVariant(t *testing.T) {
 	aacSource := uhdHDR10()
 	aacSource.AudioStreams[0].Codec = "aac"
 
+	hlg := uhdHDR10()
+	hlg.VideoRange = scan.RangeHLG
+
+	sdr := uhdHDR10()
+	sdr.VideoRange = scan.RangeSDR
+
 	h264Copy := scan.Facts{
 		Duration:     600,
 		VideoCodec:   "h264",
@@ -46,11 +52,32 @@ func TestMasterPlaylistListsOneVariant(t *testing.T) {
 				`CODECS="avc1.640028,mp4a.40.2",VIDEO-RANGE=SDR`,
 		},
 		{
-			name:  "an hevc transcode is Main 8-bit",
+			name:  "an hevc transcode of HDR10 is Main10 PQ",
 			spec:  transcode720p(VideoHEVC, SegmentFMP4),
 			facts: hdmi,
 			want: `#EXT-X-STREAM-INF:BANDWIDTH=3792000,RESOLUTION=1280x720,` +
+				`CODECS="hvc1.2.4.L120.B0,mp4a.40.2",VIDEO-RANGE=PQ`,
+		},
+		{
+			name:  "an hevc transcode of HLG is Main10 HLG",
+			spec:  transcode720p(VideoHEVC, SegmentFMP4),
+			facts: hlg,
+			want: `#EXT-X-STREAM-INF:BANDWIDTH=3792000,RESOLUTION=1280x720,` +
+				`CODECS="hvc1.2.4.L120.B0,mp4a.40.2",VIDEO-RANGE=HLG`,
+		},
+		{
+			name:  "an hevc transcode of SDR is Main 8-bit",
+			spec:  transcode720p(VideoHEVC, SegmentFMP4),
+			facts: sdr,
+			want: `#EXT-X-STREAM-INF:BANDWIDTH=3792000,RESOLUTION=1280x720,` +
 				`CODECS="hvc1.1.6.L120.B0,mp4a.40.2",VIDEO-RANGE=SDR`,
+		},
+		{
+			name:  "a copied HLG video keeps its range",
+			spec:  remux(),
+			facts: hlg,
+			want: `#EXT-X-STREAM-INF:BANDWIDTH=58000000,RESOLUTION=3840x2160,` +
+				`CODECS="hvc1.2.4.L153.B0,mp4a.40.2",VIDEO-RANGE=HLG`,
 		},
 		{
 			name:  "a remux keeps the source codec, size and range",
@@ -113,11 +140,19 @@ func TestMasterPlaylistScalesTheWidthWithTheAspect(t *testing.T) {
 	}
 }
 
-func TestMediaPlaylistCutsTheDurationIntoSixSecondSegments(t *testing.T) {
-	ts, err := MediaPlaylist(SegmentTS, 13.5)
+func mustGrid(t *testing.T, duration float64) Timeline {
+	t.Helper()
+
+	timeline, err := GridTimeline(duration)
 	if err != nil {
-		t.Fatalf("MediaPlaylist: %v", err)
+		t.Fatalf("GridTimeline(%v): %v", duration, err)
 	}
+
+	return timeline
+}
+
+func TestMediaPlaylistCutsTheDurationIntoSixSecondSegments(t *testing.T) {
+	ts := MediaPlaylist(SegmentTS, mustGrid(t, 13.5))
 
 	wantTS := "#EXTM3U\n" +
 		"#EXT-X-VERSION:3\n" +
@@ -134,10 +169,7 @@ func TestMediaPlaylistCutsTheDurationIntoSixSecondSegments(t *testing.T) {
 		t.Fatalf("ts playlist =\n%s\nwant\n%s", ts, wantTS)
 	}
 
-	fmp4, err := MediaPlaylist(SegmentFMP4, 12)
-	if err != nil {
-		t.Fatalf("MediaPlaylist: %v", err)
-	}
+	fmp4 := MediaPlaylist(SegmentFMP4, mustGrid(t, 12))
 
 	wantFMP4 := "#EXTM3U\n" +
 		"#EXT-X-VERSION:6\n" +
@@ -155,13 +187,118 @@ func TestMediaPlaylistCutsTheDurationIntoSixSecondSegments(t *testing.T) {
 	}
 }
 
-func TestMediaPlaylistNeedsTheDuration(t *testing.T) {
-	if _, err := MediaPlaylist(SegmentTS, 0); !errors.Is(err, ErrUnknownFacts) {
-		t.Fatalf("MediaPlaylist(0) error = %v, want ErrUnknownFacts", err)
+// TestARemuxPlaylistListsTheSourceKeyframeSegments is the reviewer's case: a
+// 60 s file keyed every 10 s (keyint 240 at 24 fps) is six 10 s segments,
+// not ten of 6 s, and the target duration covers them.
+func TestARemuxPlaylistListsTheSourceKeyframeSegments(t *testing.T) {
+	timeline, err := KeyframeTimeline(keyframesEvery(0, 10, 60), 60)
+	if err != nil {
+		t.Fatalf("KeyframeTimeline: %v", err)
+	}
+
+	want := "#EXTM3U\n" +
+		"#EXT-X-VERSION:3\n" +
+		"#EXT-X-TARGETDURATION:10\n" +
+		"#EXT-X-PLAYLIST-TYPE:VOD\n" +
+		"#EXT-X-MEDIA-SEQUENCE:0\n" +
+		"#EXT-X-INDEPENDENT-SEGMENTS\n" +
+		"#EXTINF:10.000000,\nseg/0.ts\n" +
+		"#EXTINF:10.000000,\nseg/1.ts\n" +
+		"#EXTINF:10.000000,\nseg/2.ts\n" +
+		"#EXTINF:10.000000,\nseg/3.ts\n" +
+		"#EXTINF:10.000000,\nseg/4.ts\n" +
+		"#EXTINF:10.000000,\nseg/5.ts\n" +
+		"#EXT-X-ENDLIST\n"
+
+	if got := MediaPlaylist(SegmentTS, timeline); got != want {
+		t.Fatalf("remux playlist =\n%s\nwant\n%s", got, want)
 	}
 }
 
-func TestSegmentCountRoundsUp(t *testing.T) {
+func TestKeyframeTimelineGroupsGOPsIntoSegmentsOfAboutSixSeconds(t *testing.T) {
+	cases := []struct {
+		name      string
+		keyframes []float64
+		duration  float64
+		want      []float64
+		lengths   []float64
+	}{
+		{
+			name:      "2 s GOPs group in threes",
+			keyframes: keyframesEvery(0, 2.002, 14),
+			duration:  14,
+			want:      []float64{0, 6.006, 12.012},
+			lengths:   []float64{6.006, 6.006, 1.988},
+		},
+		{
+			name:      "a 5.97 s GOP is a segment of its own",
+			keyframes: []float64{0, 5.97, 11.94},
+			duration:  15,
+			want:      []float64{0, 5.97, 11.94},
+			lengths:   []float64{5.97, 5.97, 3.06},
+		},
+		{
+			name:      "segment 0 counts from the file's start",
+			keyframes: []float64{0.083, 6.339, 12.595},
+			duration:  13,
+			want:      []float64{0.083, 6.339, 12.595},
+			lengths:   []float64{6.339, 6.256, 0.405},
+		},
+		{
+			name:      "unsorted, and keyframes past the end dropped",
+			keyframes: []float64{12, 0, 6, 30},
+			duration:  12,
+			want:      []float64{0, 6},
+			lengths:   []float64{6, 6},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := KeyframeTimeline(tc.keyframes, tc.duration)
+			if err != nil {
+				t.Fatalf("KeyframeTimeline: %v", err)
+			}
+
+			if len(got.Starts) != len(tc.want) {
+				t.Fatalf("starts = %v, want %v", got.Starts, tc.want)
+			}
+
+			for n := range tc.want {
+				if !near(got.Starts[n], tc.want[n]) || !near(got.Length(n), tc.lengths[n]) {
+					t.Fatalf("segment %d = %v for %v, want %v for %v",
+						n, got.Starts[n], got.Length(n), tc.want[n], tc.lengths[n])
+				}
+			}
+		})
+	}
+}
+
+func near(a, b float64) bool {
+	return a-b < 1e-9 && b-a < 1e-9
+}
+
+func TestTimelinesRefuseABadDuration(t *testing.T) {
+	for _, duration := range []float64{0, -1, MaxDuration + 1} {
+		if _, err := GridTimeline(duration); !errors.Is(err, ErrUnknownFacts) {
+			t.Fatalf("GridTimeline(%v) error = %v, want ErrUnknownFacts", duration, err)
+		}
+
+		if _, err := KeyframeTimeline([]float64{0}, duration); !errors.Is(err, ErrUnknownFacts) {
+			t.Fatalf("KeyframeTimeline(%v) error = %v, want ErrUnknownFacts", duration, err)
+		}
+	}
+
+	if _, err := GridTimeline(MaxDuration); err != nil {
+		t.Fatalf("GridTimeline(48 h) = %v, want it accepted", err)
+	}
+
+	if _, err := KeyframeTimeline([]float64{}, 60); !errors.Is(err, ErrUnknownFacts) {
+		t.Fatalf("KeyframeTimeline without keyframes = %v, want ErrUnknownFacts", err)
+	}
+}
+
+func TestGridTimelineRoundsUp(t *testing.T) {
 	cases := map[float64]int{
 		0.5:  1,
 		6:    1,
@@ -171,8 +308,8 @@ func TestSegmentCountRoundsUp(t *testing.T) {
 	}
 
 	for duration, want := range cases {
-		if got := SegmentCount(duration); got != want {
-			t.Fatalf("SegmentCount(%v) = %d, want %d", duration, got, want)
+		if got := mustGrid(t, duration).Count(); got != want {
+			t.Fatalf("GridTimeline(%v).Count() = %d, want %d", duration, got, want)
 		}
 	}
 }

@@ -3,6 +3,7 @@ package transcode
 import (
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -45,16 +46,129 @@ func MasterPlaylist(spec Spec, facts scan.Facts) string {
 		MediaName + "\n"
 }
 
-// MediaPlaylist is the VOD variant playlist of an item of duration seconds:
-// segment n covers [n*SegmentSeconds, (n+1)*SegmentSeconds), the last one
-// the remainder. It is computed rather than read from ffmpeg, so the player
-// sees every segment before any exists and seeks by asking for one. It fails
-// with ErrUnknownFacts when the duration is unknown.
-func MediaPlaylist(segment Segment, duration float64) (string, error) {
-	if duration <= 0 {
-		return "", fmt.Errorf("%w: no duration", ErrUnknownFacts)
+// MaxDuration bounds the items a session plays, in seconds: 48 hours. A
+// longer duration is a broken probe, and its playlist would be huge.
+const MaxDuration = 48 * 60 * 60
+
+// minRemuxSegment is the shortest run of source GOPs a remux groups into one
+// segment, in seconds: a little under SegmentSeconds, so a 5.97 s GOP is not
+// doubled up.
+const minRemuxSegment = SegmentSeconds - 0.5
+
+// Timeline is where the segments of one item cut: segment n covers
+// [Starts[n], Starts[n+1]) in seconds from the file's start, the last one up
+// to Duration. An encode cuts on the SegmentSeconds grid, where it forces its
+// keyframes; a remux cuts on source keyframes, the only places a copied
+// stream can be cut, so its Starts are those keyframes' times.
+type Timeline struct {
+	Starts   []float64
+	Duration float64
+}
+
+// GridTimeline is the SegmentSeconds grid of an item of duration seconds.
+// It fails with ErrUnknownFacts for a duration that is unknown or over
+// MaxDuration.
+func GridTimeline(duration float64) (Timeline, error) {
+	if err := checkDuration(duration); err != nil {
+		return Timeline{}, err
 	}
 
+	count := int(math.Ceil(duration / SegmentSeconds))
+	starts := make([]float64, count)
+
+	for n := range count {
+		starts[n] = float64(n * SegmentSeconds)
+	}
+
+	return Timeline{
+		Starts:   starts,
+		Duration: duration,
+	}, nil
+}
+
+// KeyframeTimeline groups the source keyframes (seconds from the file's
+// start, any order) of an item of duration seconds into segments of at
+// least minRemuxSegment, each opening on a keyframe. It fails with
+// ErrUnknownFacts for a bad duration or when no keyframe falls inside it.
+func KeyframeTimeline(keyframes []float64, duration float64) (Timeline, error) {
+	if err := checkDuration(duration); err != nil {
+		return Timeline{}, err
+	}
+
+	sorted := slices.Sorted(slices.Values(keyframes))
+	starts := []float64{}
+
+	for _, at := range sorted {
+		if at < 0 || at >= duration {
+			continue
+		}
+
+		if len(starts) == 0 || at-starts[len(starts)-1] >= minRemuxSegment {
+			starts = append(starts, at)
+		}
+	}
+
+	if len(starts) == 0 {
+		return Timeline{}, fmt.Errorf("%w: no keyframe inside %.3f s", ErrUnknownFacts, duration)
+	}
+
+	return Timeline{
+		Starts:   starts,
+		Duration: duration,
+	}, nil
+}
+
+func checkDuration(duration float64) error {
+	if duration <= 0 {
+		return fmt.Errorf("%w: no duration", ErrUnknownFacts)
+	}
+
+	if duration > MaxDuration {
+		return fmt.Errorf("%w: duration %.0f s is over %d s", ErrUnknownFacts, duration, MaxDuration)
+	}
+
+	return nil
+}
+
+// Count is the number of segments.
+func (t Timeline) Count() int {
+	return len(t.Starts)
+}
+
+// Length is segment n's duration in seconds. Segment 0 is counted from the
+// file's start even when the first keyframe comes a little later, so the
+// lengths add up to Duration.
+func (t Timeline) Length(n int) float64 {
+	start := t.Starts[n]
+	if n == 0 {
+		start = 0
+	}
+
+	end := t.Duration
+	if n+1 < len(t.Starts) {
+		end = t.Starts[n+1]
+	}
+
+	return end - start
+}
+
+// targetDuration is EXT-X-TARGETDURATION: the longest segment rounded up,
+// which RFC 8216 requires to be at least every EXTINF.
+func (t Timeline) targetDuration() int {
+	longest := 0.0
+
+	for n := range t.Starts {
+		longest = max(longest, t.Length(n))
+	}
+
+	// Rounding noise in a 6.000000 s length must not make the target 7.
+	return max(int(math.Ceil(longest-1e-6)), 1)
+}
+
+// MediaPlaylist is the VOD variant playlist of timeline. It is computed
+// rather than read from ffmpeg, so the player sees every segment before any
+// exists and seeks by asking for one.
+func MediaPlaylist(segment Segment, timeline Timeline) string {
 	// fMP4 needs EXT-X-MAP, which needs version 6; TS needs float EXTINF (3).
 	version := "3"
 	if segment == SegmentFMP4 {
@@ -65,7 +179,7 @@ func MediaPlaylist(segment Segment, duration float64) (string, error) {
 
 	playlist.WriteString("#EXTM3U\n")
 	playlist.WriteString("#EXT-X-VERSION:" + version + "\n")
-	playlist.WriteString("#EXT-X-TARGETDURATION:" + strconv.Itoa(SegmentSeconds) + "\n")
+	playlist.WriteString("#EXT-X-TARGETDURATION:" + strconv.Itoa(timeline.targetDuration()) + "\n")
 	playlist.WriteString("#EXT-X-PLAYLIST-TYPE:VOD\n")
 	playlist.WriteString("#EXT-X-MEDIA-SEQUENCE:0\n")
 	playlist.WriteString("#EXT-X-INDEPENDENT-SEGMENTS\n")
@@ -74,27 +188,16 @@ func MediaPlaylist(segment Segment, duration float64) (string, error) {
 		playlist.WriteString(`#EXT-X-MAP:URI="` + InitName + `"` + "\n")
 	}
 
-	count := SegmentCount(duration)
 	extension := segmentExtension(segment)
 
-	for n := range count {
-		length := float64(SegmentSeconds)
-		if n == count-1 {
-			length = duration - float64(n*SegmentSeconds)
-		}
-
-		playlist.WriteString("#EXTINF:" + strconv.FormatFloat(length, 'f', 6, 64) + ",\n")
+	for n := range timeline.Count() {
+		playlist.WriteString("#EXTINF:" + strconv.FormatFloat(timeline.Length(n), 'f', 6, 64) + ",\n")
 		playlist.WriteString("seg/" + strconv.Itoa(n) + extension + "\n")
 	}
 
 	playlist.WriteString("#EXT-X-ENDLIST\n")
 
-	return playlist.String(), nil
-}
-
-// SegmentCount is how many segments an item of duration seconds (> 0) has.
-func SegmentCount(duration float64) int {
-	return int(math.Ceil(duration / SegmentSeconds))
+	return playlist.String()
 }
 
 // segmentExtension is the file extension of a segment, as args.go names the
@@ -140,8 +243,9 @@ func outputSize(video VideoSpec, facts scan.Facts) (int, int) {
 	return width, height
 }
 
-// videoCodecs is the RFC 6381 name of the video stream. An encode is always
-// 8-bit 4:2:0 (args.go): High for h264, Main for hevc. Copied video is named
+// videoCodecs is the RFC 6381 name of the video stream. An encode is 4:2:0
+// (args.go): High for h264, Main for hevc, Main10 for an hevc that keeps an
+// HDR range. Copied video is named
 // from the scanned profile; the scan records no level, so it is read off the
 // height.
 func videoCodecs(video VideoSpec, facts scan.Facts) (string, bool) {
@@ -153,7 +257,8 @@ func videoCodecs(video VideoSpec, facts scan.Facts) (string, bool) {
 	}
 
 	copied := video.Codec == VideoCopy
-	tenBit := copied && (facts.BitDepth >= 10 || strings.Contains(facts.VideoProfile, "10"))
+	tenBit := copied && (facts.BitDepth >= 10 || strings.Contains(facts.VideoProfile, "10")) ||
+		!copied && encodeRange(video, facts) != scan.RangeSDR
 
 	switch codec {
 	case string(VideoH264):
@@ -280,14 +385,11 @@ func audioCodecs(audio AudioSpec, facts scan.Facts) (string, bool) {
 	return name, ok
 }
 
-// videoRange is the VIDEO-RANGE value: an encode is SDR (no tone mapping
-// yet), copied video keeps the source's transfer.
+// videoRange is the VIDEO-RANGE value of the range leaving ffmpeg: copied
+// video keeps the source's, an encode keeps HDR10 or HLG only as a Main10
+// hevc (encodeRange) and is SDR otherwise, since there is no tone mapping.
 func videoRange(video VideoSpec, facts scan.Facts) string {
-	if video.Codec != VideoCopy {
-		return "SDR"
-	}
-
-	switch facts.VideoRange {
+	switch outputRange(video, facts) {
 	case scan.RangeHDR10, scan.RangeDV:
 		return "PQ"
 	case scan.RangeHLG:

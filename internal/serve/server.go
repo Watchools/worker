@@ -82,6 +82,9 @@ type Config struct {
 	CacheRoot string
 	// Start runs ffmpeg for a stream session; nil runs the one on PATH.
 	Start transcode.Starter
+	// Keyframes reads a remuxed item's keyframes; nil runs the ffprobe on
+	// PATH.
+	Keyframes transcode.KeyframeReader
 }
 
 // Server is the LAN http.Handler:
@@ -96,8 +99,10 @@ type Config struct {
 //	GET|HEAD /v1/s/{token}/subs/{n} -> the n-th sidecar of the session's video as UTF-8 text;
 //	                                404 {error} otherwise
 //	GET|HEAD /v1/s/{token}/speed?bytes=n -> n random bytes (1..10 MiB), any session
-//	GET|HEAD /v1/s/{token}/{master.m3u8,v.m3u8,init.mp4,seg/{n}.{ts|m4s},vtt/{i}.vtt}
-//	                             -> the HLS rendition of a remux or transcode session
+//	GET|HEAD /v1/s/{token}/{master.m3u8,v.m3u8} -> the playlists of a remux or transcode session
+//	GET /v1/s/{token}/{init.mp4,seg/{n}.{ts|m4s},vtt/{i}.vtt}
+//	                             -> the files of that rendition; HEAD on them is 405, since
+//	                                answering it would start ffmpeg
 //
 // Every response, errors and 416 included, carries Cache-Control: no-store.
 // The server writes no log line, so neither a grant nor a token can leak
@@ -131,6 +136,7 @@ func New(config Config) *Server {
 			Encoders:  config.Capability.Encoders,
 			CacheRoot: config.CacheRoot,
 			Start:     config.Start,
+			Keyframes: config.Keyframes,
 			Now:       now,
 		}),
 		mux: http.NewServeMux(),
@@ -146,6 +152,16 @@ func New(config Config) *Server {
 	s.mux.HandleFunc("GET /v1/s/{token}/"+transcode.InitName, s.initSegment)
 	s.mux.HandleFunc("GET /v1/s/{token}/seg/{name}", s.segment)
 	s.mux.HandleFunc("GET /v1/s/{token}/vtt/{name}", s.embeddedSubtitle)
+
+	// A GET route answers HEAD too, which here would start ffmpeg for a
+	// response without a body.
+	for _, path := range []string{
+		"/v1/s/{token}/" + transcode.InitName,
+		"/v1/s/{token}/seg/{name}",
+		"/v1/s/{token}/vtt/{name}",
+	} {
+		s.mux.HandleFunc("HEAD "+path, headNotAllowed)
+	}
 
 	return s
 }
@@ -216,7 +232,7 @@ func (s *Server) openSession(w http.ResponseWriter, r *http.Request) {
 	var hls *transcode.Session
 
 	if claims.Kind == grant.KindStream && claims.Play.Mode != grant.ModeDirect {
-		hls, err = s.transcodes.Open(transcode.Params{
+		hls, err = s.transcodes.Open(r.Context(), transcode.Params{
 			Play:    *claims.Play,
 			Facts:   entry.Facts,
 			Open:    s.itemOpener(claims.Folder, claims.PathHash),
@@ -519,23 +535,12 @@ func (s *Server) subtitle(w http.ResponseWriter, r *http.Request) {
 // sidecarAt returns sidecars[n] for n in canonical decimal form only, so
 // "01" and "+1" are not other names for the same subtitle.
 func sidecarAt(sidecars []scan.Sidecar, raw string) (scan.Sidecar, bool) {
-	n, ok := canonicalIndex(raw)
+	n, ok := transcode.ParseIndex(raw)
 	if !ok || n >= len(sidecars) {
 		return scan.Sidecar{}, false
 	}
 
 	return sidecars[n], true
-}
-
-// canonicalIndex parses raw as a non-negative integer in canonical decimal
-// form only, so "01", "+1" and "1 " name nothing.
-func canonicalIndex(raw string) (int, bool) {
-	n, err := strconv.Atoi(raw)
-	if err != nil || n < 0 || strconv.Itoa(n) != raw {
-		return 0, false
-	}
-
-	return n, true
 }
 
 // numberedName parses "<n><extension>" with n canonical.
@@ -545,7 +550,13 @@ func numberedName(name, extension string) (int, bool) {
 		return 0, false
 	}
 
-	return canonicalIndex(raw)
+	return transcode.ParseIndex(raw)
+}
+
+// headNotAllowed answers HEAD on a rendition file, which only a GET serves.
+func headNotAllowed(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Allow", http.MethodGet)
+	writeError(w, http.StatusMethodNotAllowed, "method_not_allowed")
 }
 
 // maxSpeedBytes bounds a speed probe: 10 MiB.
@@ -560,7 +571,7 @@ func (s *Server) speed(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	n, ok := canonicalIndex(r.URL.Query().Get("bytes"))
+	n, ok := transcode.ParseIndex(r.URL.Query().Get("bytes"))
 	if !ok || n < 1 || n > maxSpeedBytes {
 		writeError(w, http.StatusBadRequest, "invalid_request")
 

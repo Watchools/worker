@@ -2,7 +2,7 @@
   "endpoint": "POST /api/v1/worker/pair/start",
   "auth": "none",
   "request": {
-    "protocol": 1,
+    "protocol": 2,
     "name": "Living room Mac",
     "platform": {
       "os": "darwin",
