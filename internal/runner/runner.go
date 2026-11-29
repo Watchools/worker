@@ -12,6 +12,8 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -250,6 +252,10 @@ func (r *Runner) Run(ctx context.Context) error {
 	}
 	defer stopServing()
 	defer r.tunnel.Stop()
+
+	// Every ffmpeg ends with the worker, before the LAN shutdown waits on
+	// the requests that wait for one.
+	defer r.closeServer()
 
 	// 3. The admin socket comes after the LAN bind, whose port its status
 	// reports; a worker that cannot bind it still serves.
@@ -593,9 +599,29 @@ func (r *Runner) activate() {
 		Verifier:   grant.NewVerifier(r.state.WorkerID, r.trust.cloudKeys, r.trust.now),
 		Now:        r.trust.now,
 		RemoteHost: r.currentRemoteHost,
+		Capability: r.capability,
+		CacheRoot:  cacheRoot(r.config.StateDir),
 	})
 	r.lan.current.Store(r.server)
 	r.status.paired()
+}
+
+// closeServer ends the sessions of the current pairing and kills their
+// ffmpeg; a worker still on its first pairing has no server yet.
+func (r *Runner) closeServer() {
+	if r.server != nil {
+		r.server.Close()
+	}
+}
+
+// cacheRoot is where transcodes write their segments: the CACHE_DIRECTORY
+// systemd sets for the unit (the first of its list), else <state>/cache.
+func cacheRoot(stateDir string) string {
+	if dirs := filepath.SplitList(os.Getenv("CACHE_DIRECTORY")); len(dirs) > 0 && dirs[0] != "" {
+		return dirs[0]
+	}
+
+	return filepath.Join(stateDir, "cache")
 }
 
 // unpair is the answer to a 401: forget the pairing, then pair again.
@@ -612,10 +638,7 @@ func (r *Runner) unpair() error {
 func (r *Runner) forgetPairing() error {
 	r.lan.current.Store(nil)
 	r.status.connecting()
-
-	if r.server != nil {
-		r.server.RevokeAll()
-	}
+	r.closeServer()
 
 	r.trust.set(nil, 0)
 	r.syncRemote("", "")
