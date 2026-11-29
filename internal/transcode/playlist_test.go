@@ -300,16 +300,35 @@ func TestTimelinesRefuseABadDuration(t *testing.T) {
 
 func TestGridTimelineRoundsUp(t *testing.T) {
 	cases := map[float64]int{
-		0.5:  1,
-		6:    1,
-		6.01: 2,
-		12:   2,
-		13.5: 3,
+		0.2:    1,
+		0.5:    1,
+		6:      1,
+		6.6:    2,
+		12:     2,
+		13.5:   3,
+		30.006: 5,
+		30.5:   6,
 	}
 
 	for duration, want := range cases {
 		if got := mustGrid(t, duration).Count(); got != want {
 			t.Fatalf("GridTimeline(%v).Count() = %d, want %d", duration, got, want)
 		}
+	}
+}
+
+func TestGridTimelineEndsAtTheLastFullSegmentBeforeATinyTail(t *testing.T) {
+	timeline := mustGrid(t, 30.006)
+
+	if timeline.Duration != 30 {
+		t.Fatalf("Duration = %v, want 30", timeline.Duration)
+	}
+
+	if got := timeline.Length(timeline.Count() - 1); got != SegmentSeconds {
+		t.Fatalf("last segment = %v s, want %d", got, SegmentSeconds)
+	}
+
+	if got := MediaPlaylist(SegmentTS, timeline); strings.Contains(got, "#EXTINF:0.006") {
+		t.Fatalf("playlist lists the 6 ms tail:\n%s", got)
 	}
 }

@@ -65,15 +65,27 @@ type Timeline struct {
 	Duration float64
 }
 
-// GridTimeline is the SegmentSeconds grid of an item of duration seconds.
-// It fails with ErrUnknownFacts for a duration that is unknown or over
-// MaxDuration.
+// minGridTail is the shortest remainder past the last full grid segment the
+// playlist lists, in seconds. A shorter one (a 30.006 s file's 6 ms) holds a
+// packet or two and no video frame, which players stall on, so the playlist
+// ends at the last full segment and those milliseconds are never requested.
+const minGridTail = 0.5
+
+// GridTimeline is the SegmentSeconds grid of an item of duration seconds,
+// without a remainder shorter than minGridTail. It fails with
+// ErrUnknownFacts for a duration that is unknown or over MaxDuration.
 func GridTimeline(duration float64) (Timeline, error) {
 	if err := checkDuration(duration); err != nil {
 		return Timeline{}, err
 	}
 
 	count := int(math.Ceil(duration / SegmentSeconds))
+
+	if tail := duration - float64((count-1)*SegmentSeconds); count > 1 && tail < minGridTail {
+		count--
+		duration = float64(count * SegmentSeconds)
+	}
+
 	starts := make([]float64, count)
 
 	for n := range count {
