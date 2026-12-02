@@ -40,6 +40,9 @@ const (
 	// defaultWait is how long a variant playlist request waits for the first
 	// complete segment.
 	defaultWait = 20 * time.Second
+	// firstSegmentWait bounds POST live from its start to the channel's first
+	// complete segment; the open's own Timeout runs inside it.
+	firstSegmentWait = 45 * time.Second
 	// liveKeep is how many segments behind the newest stay on disk: ten
 	// minutes, so a long watch cannot fill the disk.
 	liveKeep = 600 / transcode.LiveSegmentSeconds
@@ -88,6 +91,14 @@ type LiveStarter func(args []string, stdin *os.File) (transcode.Process, error)
 // open anything but the head it is given.
 type LiveProber func(ctx context.Context, head []byte) (scan.Facts, error)
 
+// LiveSlots hands out the machine's video encode slots, the ones the LAN
+// server's transcodes take, so live encodes and transcodes share one cap.
+// TakeSlot reports ok false when none is free; release gives the slot back
+// and is safe to call more than once.
+type LiveSlots interface {
+	TakeSlot() (release func(), ok bool)
+}
+
 // LiveConfig wires a Live.
 type LiveConfig struct {
 	// Policy is the dial policy of every upstream fetch, the owner's
@@ -99,6 +110,9 @@ type LiveConfig struct {
 	// Encoders are this machine's measured encoders; a channel that is not
 	// h264 is encoded to h264 by the one ChooseEncoder picks.
 	Encoders []capability.Encoder
+	// Slots caps the channels that encode: each takes one slot for as long
+	// as its ffmpeg runs, a copied channel none. Nil caps nothing.
+	Slots LiveSlots
 	// Start runs ffmpeg; nil runs the ffmpeg on PATH.
 	Start LiveStarter
 	// Probe reads a channel's head; nil runs the ffprobe on PATH.
@@ -118,6 +132,7 @@ type Live struct {
 	policy   Policy
 	dir      string
 	encoders []capability.Encoder
+	slots    LiveSlots
 	start    LiveStarter
 	probe    LiveProber
 	now      func() time.Time
@@ -129,6 +144,8 @@ type Live struct {
 	headBytes   int
 	wait        time.Duration
 	openTimeout time.Duration
+	// firstWait bounds a Start, from its first step to its answer.
+	firstWait time.Duration
 
 	mu       sync.Mutex
 	sessions map[string]*liveSession
@@ -161,6 +178,7 @@ func NewLive(config LiveConfig) *Live {
 		policy:      config.Policy,
 		dir:         filepath.Join(config.CacheRoot, liveDir),
 		encoders:    config.Encoders,
+		slots:       config.Slots,
 		start:       config.Start,
 		probe:       config.Probe,
 		now:         config.Now,
@@ -168,6 +186,7 @@ func NewLive(config LiveConfig) *Live {
 		headBytes:   defaultHeadBytes,
 		wait:        defaultWait,
 		openTimeout: Timeout,
+		firstWait:   firstSegmentWait,
 		sessions:    map[string]*liveSession{},
 	}
 
@@ -195,10 +214,14 @@ func NewLive(config LiveConfig) *Live {
 }
 
 // Start answers POST /v1/r/{token}/live: {"stream_id"} on an Xtream session,
-// {"entry_url"} on an M3U one, 200 {"hls_url"} once ffmpeg runs. The previous
-// channel of the session is stopped, its upstream closed, before the new one
-// is fetched.
+// {"entry_url"} on an M3U one, 200 {"hls_url"} once ffmpeg wrote the first
+// complete segment, within firstSegmentWait of the request; 503 busy when
+// the channel must be encoded and no slot is free, 404 when the session
+// ended meanwhile. The previous channel of the session is stopped, its
+// upstream closed, before the new one is fetched.
 func (l *Live) Start(w http.ResponseWriter, r *http.Request, session *Session) {
+	deadline := time.Now().Add(l.firstWait)
+
 	// 1. Build the upstream URL; a body the relay refuses stops nothing.
 	target, label, code := liveTarget(w, r, session)
 	if code != "" {
@@ -215,9 +238,18 @@ func (l *Live) Start(w http.ResponseWriter, r *http.Request, session *Session) {
 
 	// 2. Take the session's channel slot; the old upstream is gone on return.
 	ch := l.replace(session)
+	if ch == nil {
+		writeError(w, http.StatusNotFound, "not_found")
 
-	// 3. Fetch, probe and start ffmpeg.
+		return
+	}
+
+	// 3. Fetch, probe and start ffmpeg, then wait for its first segment.
 	failure := l.open(r, session, ch, target)
+	if failure == nil {
+		failure = l.awaitFirstSegment(r, ch, deadline)
+	}
+
 	if failure != nil {
 		l.drop(session, ch)
 		l.log.Printf("Relay session %s: live %d failed: %s.", session.ID(), ch.n, failure.code)
@@ -226,8 +258,8 @@ func (l *Live) Start(w http.ResponseWriter, r *http.Request, session *Session) {
 		return
 	}
 
-	// 4. The open held the channel against the idle sweep; its idle clock
-	// starts now.
+	// 4. The open and the wait held the channel against the idle sweep; its
+	// idle clock starts now.
 	l.release(session, ch)
 	l.log.Printf("Relay session %s: live %d started for %s.", session.ID(), ch.n, label)
 
@@ -379,9 +411,19 @@ func xtreamLiveURL(session *Session, id string) *url.URL {
 }
 
 // replace makes a new channel the session's current one and stops the one it
-// replaces, closing its upstream, before returning.
+// replaces, closing its upstream, before returning. It is nil, and nothing
+// changed, once the session ended.
 func (l *Live) replace(session *Session) *channel {
 	l.mu.Lock()
+
+	// The relay turns Ended true before it calls End, and End takes l.mu to
+	// delete the entry: either this check sees the end, or End runs after
+	// this lock is released and stops the channel made here.
+	if session.Ended() {
+		l.mu.Unlock()
+
+		return nil
+	}
 
 	state := l.sessions[session.ID()]
 	if state == nil {
@@ -516,7 +558,12 @@ func (l *Live) open(r *http.Request, session *Session, ch *channel, target *url.
 	defer stopWatch()
 
 	// 2. Fetch from nothing the browser sent but the session's user agent.
-	upstream, err := http.NewRequestWithContext(ch.ctx, http.MethodGet, target.String(), nil)
+	// The session's own host, the Xtream panel or the M3U playlist's, is the
+	// one relay-allow-lan may reach on the home network; an entry elsewhere
+	// stays public-only.
+	ctx := WithLANHost(ch.ctx, session.base.Hostname())
+
+	upstream, err := http.NewRequestWithContext(ctx, http.MethodGet, target.String(), nil)
 	if err != nil {
 		ch.finish()
 
@@ -611,6 +658,17 @@ func (l *Live) launch(ch *channel, head []byte) (transcode.Process, *os.File, *l
 		return nil, nil, failed(http.StatusConflict, "no_encoder")
 	case err != nil:
 		return nil, nil, failed(http.StatusUnprocessableEntity, "unsupported_format")
+	}
+
+	// An encode takes a slot as a transcode does; ch.finish gives it back
+	// once ffmpeg exited, or once the open failed past this point.
+	if video.Codec != transcode.VideoCopy && l.slots != nil {
+		release, ok := l.slots.TakeSlot()
+		if !ok {
+			return nil, nil, failed(http.StatusServiceUnavailable, "busy")
+		}
+
+		ch.releaseSlot = release
 	}
 
 	if err := os.MkdirAll(ch.dir, 0o700); err != nil {
@@ -726,6 +784,37 @@ func (l *Live) run(
 	ch.finish()
 }
 
+// awaitFirstSegment waits until the started ch lists its first complete
+// segment, up to deadline; on any other end it stops ch and returns the
+// answer. The caller holds ch against the idle sweep meanwhile.
+func (l *Live) awaitFirstSegment(r *http.Request, ch *channel, deadline time.Time) *liveFailure {
+	entries, ended := ch.awaitSegment(r.Context(), deadline)
+
+	// 1. The channel has a segment to play.
+	if len(entries) > 0 {
+		return nil
+	}
+
+	// 2. Stop it for the first reason that holds; a cause already set by a
+	// replace, a stop or ffmpeg's own exit wins over the one given here.
+	switch {
+	case r.Context().Err() != nil:
+		ch.stop(errClientGone)
+	case ended || ch.finished():
+		ch.stop(errFinished)
+	default:
+		ch.stop(errOpenTimeout)
+	}
+
+	// 3. A channel that ended by itself without a segment is ffmpeg's
+	// failure: an upstream that ends makes ffmpeg close a last segment.
+	if context.Cause(ch.ctx) == errFinished {
+		return failed(http.StatusInternalServerError, "ffmpeg_failed")
+	}
+
+	return openError(ch, nil)
+}
+
 // variant answers ffmpeg's playlist with its complete segments only, waiting
 // up to wait for the first one.
 func (l *Live) variant(w http.ResponseWriter, r *http.Request, session *Session, ch *channel) {
@@ -735,19 +824,9 @@ func (l *Live) variant(w http.ResponseWriter, r *http.Request, session *Session,
 		defer l.release(session, ch)
 	}
 
-	deadline := time.Now().Add(l.wait)
-
-	entries, ended := ch.playlist()
-
-	for len(entries) == 0 && !ended && !ch.finished() && time.Now().Before(deadline) {
-		select {
-		case <-r.Context().Done():
-			return
-		case <-ch.done:
-		case <-time.After(livePoll):
-		}
-
-		entries, ended = ch.playlist()
+	entries, ended := ch.awaitSegment(r.Context(), time.Now().Add(l.wait))
+	if r.Context().Err() != nil {
+		return
 	}
 
 	if !l.isCurrent(session, ch) {
@@ -869,6 +948,10 @@ type channel struct {
 	cancel context.CancelCauseFunc
 	// done is closed once the upstream is closed and ffmpeg exited.
 	done chan struct{}
+	// releaseSlot gives back the encode slot the launch took, nil for a
+	// copy; the open sets it before the run goroutine starts, and finish
+	// calls it.
+	releaseSlot func()
 
 	mu        sync.Mutex
 	conns     []net.Conn
@@ -897,8 +980,8 @@ func (l *Live) newChannel(sessionID string, n int) *channel {
 	dial := policy.Dial
 	if dial == nil {
 		dial = (&net.Dialer{
-			Timeout: dialTimeout,
-			Control: policy.control,
+			Timeout:        dialTimeout,
+			ControlContext: controlContext,
 		}).DialContext
 	}
 
@@ -945,11 +1028,17 @@ func (c *channel) closeConns() {
 	c.conns = nil
 }
 
-// finish closes the channel's connections and marks it ended; its owner, the
-// open or the run goroutine, calls it once.
+// finish closes the channel's connections, gives back its encode slot and
+// marks it ended; its owner, the open or the run goroutine, calls it once,
+// after ffmpeg exited or never started. A stop returns with the slot back.
 func (c *channel) finish() {
 	c.cancel(errFinished)
 	c.closeConns()
+
+	if c.releaseSlot != nil {
+		c.releaseSlot()
+	}
+
 	close(c.done)
 }
 
@@ -1033,6 +1122,28 @@ func (c *channel) playlist() ([]playlistEntry, bool) {
 	}
 
 	return entries, ended
+}
+
+// awaitSegment returns the playlist once it lists a complete segment or its
+// end, once the channel finished, once ctx ended, or at deadline, whichever
+// comes first.
+func (c *channel) awaitSegment(ctx context.Context, deadline time.Time) ([]playlistEntry, bool) {
+	for {
+		// A channel seen finished before the read has nothing more to write.
+		finished := c.finished()
+		entries, ended := c.playlist()
+
+		if len(entries) > 0 || ended || finished || !time.Now().Before(deadline) {
+			return entries, ended
+		}
+
+		select {
+		case <-ctx.Done():
+			return entries, ended
+		case <-c.done:
+		case <-time.After(livePoll):
+		}
+	}
 }
 
 func (c *channel) complete(index int) bool {

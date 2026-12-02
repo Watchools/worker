@@ -28,6 +28,7 @@ import (
 	"github.com/watchools/worker/internal/scan"
 	"github.com/watchools/worker/internal/serve"
 	"github.com/watchools/worker/internal/state"
+	"github.com/watchools/worker/internal/transcode"
 	"github.com/watchools/worker/internal/tunnel"
 )
 
@@ -607,12 +608,21 @@ func (r *Runner) activate() {
 	r.unsent = map[string]bool{}
 	r.treeHash = [sha256.Size]byte{}
 
-	// The live channels share the transcode cache root, in their own live
-	// subdirectory, emptied here as the transcodes' is by serve.New.
+	// One transcode manager per server: its slots cap the stream sessions'
+	// transcodes and the live channels' encodes together, and the server's
+	// Close closes it. The live channels share its cache root, in their own
+	// live subdirectory, which NewLive empties as NewManager empties its own.
+	transcodes := transcode.NewManager(transcode.Config{
+		Encoders:  r.capability.Encoders,
+		CacheRoot: cacheRoot(r.config.StateDir),
+		Now:       r.trust.now,
+	})
+
 	live := relay.NewLive(relay.LiveConfig{
 		Policy:    relay.Policy{AllowLAN: r.config.RelayAllowLAN},
 		CacheRoot: cacheRoot(r.config.StateDir),
 		Encoders:  r.capability.Encoders,
+		Slots:     transcodes,
 		Logger:    r.log,
 	})
 
@@ -624,6 +634,7 @@ func (r *Runner) activate() {
 		RemoteHost:    r.currentRemoteHost,
 		Capability:    r.capability,
 		CacheRoot:     cacheRoot(r.config.StateDir),
+		Transcodes:    transcodes,
 		RelayAllowLAN: r.config.RelayAllowLAN,
 		Live:          live,
 		Logger:        r.log,

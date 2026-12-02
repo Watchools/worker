@@ -140,6 +140,26 @@ func NewVerifier(workerID string, keys func() []state.CloudKey, now func() time.
 // burns the jti of the genuine one. The error wraps one of the Err values and
 // never carries the grant text.
 func (v *Verifier) Verify(raw string, kinds ...Kind) (Claims, error) {
+	claims, err := v.Check(raw, kinds...)
+	if err != nil {
+		return Claims{}, err
+	}
+
+	if err := v.Spend(claims); err != nil {
+		return Claims{}, err
+	}
+
+	return claims, nil
+}
+
+// Check runs every check Verify runs except the last: it authenticates raw,
+// checks its claims and its kind against kinds, and returns the claims
+// without spending the jti. A caller that needs one more check on the claims
+// (the relay's provider host) calls Check, decides, and only then Spend; a
+// grant it turns away stays usable where it belongs. Replay is caught only at
+// Spend, so Check alone is no replay guard. The error wraps one of the Err
+// values and never carries the grant text.
+func (v *Verifier) Check(raw string, kinds ...Kind) (Claims, error) {
 	// 1. Decode both segments; the signature covers the payload text as sent.
 	segment, sig, claims, err := decode(raw)
 	if err != nil {
@@ -165,11 +185,6 @@ func (v *Verifier) Verify(raw string, kinds ...Kind) (Claims, error) {
 	// so the app can still take it where it belongs.
 	if len(kinds) > 0 && !slices.Contains(kinds, claims.Kind) {
 		return Claims{}, fmt.Errorf("%w: %q", ErrKind, claims.Kind)
-	}
-
-	// 5. Spend the jti last.
-	if err := v.spend(claims); err != nil {
-		return Claims{}, err
 	}
 
 	return claims, nil
@@ -269,9 +284,11 @@ func checkPlay(claims Claims) error {
 	return claims.Play.validate()
 }
 
-// spend records claims.JTI and drops the jtis of grants that can no longer
-// pass the expiry check, which keeps the set as small as the live grants.
-func (v *Verifier) spend(claims Claims) error {
+// Spend records claims.JTI, the single use of a grant Check accepted, and
+// drops the jtis of grants that can no longer pass the expiry check, which
+// keeps the set as small as the live grants. It returns ErrReplay when the jti
+// was spent before. claims must come from Check; Spend does not verify them.
+func (v *Verifier) Spend(claims Claims) error {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 

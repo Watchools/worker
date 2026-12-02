@@ -74,6 +74,11 @@ type Config struct {
 	// Keyframes reads a remuxed item's keyframes; nil runs the ffprobe on
 	// PATH.
 	Keyframes transcode.KeyframeReader
+	// Transcodes runs the stream sessions' transcodes, its slots shared with
+	// whatever else the caller handed it to (the relay's live channels); the
+	// server closes it on Close. Nil builds one from Capability, CacheRoot,
+	// Start, Keyframes and Now.
+	Transcodes *transcode.Manager
 	// RelayAllowLAN is the owner's relay-allow-lan: relay fetches may reach
 	// the home network.
 	RelayAllowLAN bool
@@ -135,6 +140,17 @@ func New(config Config) *Server {
 		now = time.Now
 	}
 
+	transcodes := config.Transcodes
+	if transcodes == nil {
+		transcodes = transcode.NewManager(transcode.Config{
+			Encoders:  config.Capability.Encoders,
+			CacheRoot: config.CacheRoot,
+			Start:     config.Start,
+			Keyframes: config.Keyframes,
+			Now:       now,
+		})
+	}
+
 	s := &Server{
 		workerID:   config.WorkerID,
 		index:      config.Index,
@@ -142,13 +158,7 @@ func New(config Config) *Server {
 		now:        now,
 		remoteHost: config.RemoteHost,
 		sessions:   newSessions(),
-		transcodes: transcode.NewManager(transcode.Config{
-			Encoders:  config.Capability.Encoders,
-			CacheRoot: config.CacheRoot,
-			Start:     config.Start,
-			Keyframes: config.Keyframes,
-			Now:       now,
-		}),
+		transcodes: transcodes,
 		cors: cors{
 			web:   config.WebOrigins,
 			extra: config.CORSOrigins,
@@ -843,7 +853,9 @@ func writeError(w http.ResponseWriter, status int, code string) {
 
 // noStoreWriter sets Cache-Control: no-store as the header goes out, which
 // is the only point that covers every path: http.ServeContent deletes the
-// header on its own error answers (416 among them) since Go 1.23.
+// header on its own error answers (416 among them) since Go 1.23. It sets
+// X-Content-Type-Options: nosniff at the same point, because the relay copies
+// the provider's Content-Type through and a browser must not guess another.
 type noStoreWriter struct {
 	http.ResponseWriter
 	wroteHeader bool
@@ -851,6 +863,7 @@ type noStoreWriter struct {
 
 func (w *noStoreWriter) WriteHeader(status int) {
 	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 
 	if status >= http.StatusOK {
 		w.wroteHeader = true

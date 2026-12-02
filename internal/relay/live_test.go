@@ -10,6 +10,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -97,11 +98,14 @@ func (c *countedConn) Close() error {
 }
 
 // fakeLiveFFmpeg stands in for ffmpeg: each run reads its stdin until EOF or
-// a kill and writes the segments a test asks for.
+// a kill and writes the segments a test asks for. A run starts with its
+// first segment complete, since POST live answers only once one is, unless
+// holdSegments is set.
 type fakeLiveFFmpeg struct {
-	mu      sync.Mutex
-	runs    []*fakeLiveRun
-	exitErr error
+	mu           sync.Mutex
+	runs         []*fakeLiveRun
+	exitErr      error
+	holdSegments bool
 }
 
 type fakeLiveRun struct {
@@ -127,8 +131,16 @@ func (f *fakeLiveFFmpeg) start(args []string, stdin *os.File) (transcode.Process
 
 	f.mu.Lock()
 	f.runs = append(f.runs, run)
-	exitErr := f.exitErr
+	exitErr, holdSegments := f.exitErr, f.holdSegments
 	f.mu.Unlock()
+
+	if !holdSegments {
+		if err := writeLiveSegment(run.dir, 1); err != nil {
+			_ = stdin.Close()
+
+			return nil, err
+		}
+	}
 
 	go func() {
 		buf := make([]byte, 32<<10)
@@ -228,9 +240,16 @@ func (r *fakeLiveRun) readBytes(t *testing.T, n int) []byte {
 func (r *fakeLiveRun) writeSegment(t *testing.T, i int) {
 	t.Helper()
 
+	if err := writeLiveSegment(r.dir, i); err != nil {
+		t.Fatalf("write segment %d: %v", i, err)
+	}
+}
+
+// writeLiveSegment is writeSegment in dir, for the fake's own first segment.
+func writeLiveSegment(dir string, i int) error {
 	name := strconv.Itoa(i)
-	if err := os.WriteFile(filepath.Join(r.dir, name+".ts"), []byte("segment "+name), 0o600); err != nil {
-		t.Fatalf("write segment: %v", err)
+	if err := os.WriteFile(filepath.Join(dir, name+".ts"), []byte("segment "+name), 0o600); err != nil {
+		return err
 	}
 
 	playlist := "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:0\n" +
@@ -239,9 +258,7 @@ func (r *fakeLiveRun) writeSegment(t *testing.T, i int) {
 		playlist += "#EXTINF:4.000000,\n" + strconv.Itoa(done) + ".ts\n"
 	}
 
-	if err := os.WriteFile(filepath.Join(r.dir, transcode.PlaylistName), []byte(playlist), 0o600); err != nil {
-		t.Fatalf("write playlist: %v", err)
-	}
+	return os.WriteFile(filepath.Join(dir, transcode.PlaylistName), []byte(playlist), 0o600)
 }
 
 type liveHarness struct {
@@ -259,7 +276,9 @@ type liveHarness struct {
 // headBytes is the probe head of a test channel: 16 TS packets.
 const headBytes = 16 * 188
 
-func newLiveHarness(t *testing.T) *liveHarness {
+// newLiveHarness builds the harness; each setup runs on it before its server
+// takes a request, so what it sets needs no lock.
+func newLiveHarness(t *testing.T, setups ...func(lh *liveHarness)) *liveHarness {
 	t.Helper()
 
 	lh := &liveHarness{
@@ -270,6 +289,8 @@ func newLiveHarness(t *testing.T) *liveHarness {
 	}
 
 	lh.harness = newHarnessWith(t, func(h *harness) LiveHandler {
+		lh.harness = h
+
 		policy := h.net.policy(false)
 		policy.Dial = lh.conns.wrap(policy.Dial)
 
@@ -286,6 +307,10 @@ func newLiveHarness(t *testing.T) *liveHarness {
 		})
 		lh.handle.headBytes = headBytes
 		lh.handle.wait = time.Second
+
+		for _, setup := range setups {
+			setup(lh)
+		}
 
 		return lh.handle
 	})
@@ -603,6 +628,10 @@ func TestTheVariantWaitsForTheFirstSegment(t *testing.T) {
 	lh := newLiveHarness(t)
 	_, hlsURL, run := lh.startChannel()
 
+	// The channel answered with segment 0 complete; take ffmpeg back to
+	// writing its first one.
+	run.writeSegment(t, 0)
+
 	go func() {
 		time.Sleep(100 * time.Millisecond)
 		run.writeSegment(t, 1)
@@ -735,6 +764,10 @@ func TestAVariantWaitingForItsFirstSegmentKeepsTheChannel(t *testing.T) {
 	lh := newLiveHarness(t)
 	_, hlsURL, run := lh.startChannel()
 	lh.handle.wait = 5 * time.Second
+
+	// The channel answered with segment 0 complete; take ffmpeg back to
+	// writing its first one.
+	run.writeSegment(t, 0)
 
 	variant := make(chan *http.Response, 1)
 
@@ -928,6 +961,313 @@ func TestParseProbeReadsTheFirstVideoStream(t *testing.T) {
 	if _, err := parseProbe([]byte(`{"streams":[{"codec_type":"audio","codec_name":"mp2"}]}`)); err == nil {
 		t.Fatal("a head without video probed fine")
 	}
+}
+
+// fakeSlots hands out free transcode slots and counts what live channels
+// took and gave back; a release called twice is counted apart.
+type fakeSlots struct {
+	mu       sync.Mutex
+	free     int
+	taken    int
+	released int
+	double   int
+}
+
+func (s *fakeSlots) TakeSlot() (func(), bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.free == 0 {
+		return nil, false
+	}
+
+	s.free--
+	s.taken++
+
+	calls := 0
+
+	return func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+
+		calls++
+		if calls > 1 {
+			s.double++
+
+			return
+		}
+
+		s.free++
+		s.released++
+	}, true
+}
+
+func (s *fakeSlots) counts() (int, int, int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	return s.taken, s.released, s.double
+}
+
+func (s *fakeSlots) held() int {
+	taken, released, _ := s.counts()
+
+	return taken - released
+}
+
+// assertHeld fails unless the channels hold n slots and gave none back twice.
+func (s *fakeSlots) assertHeld(t *testing.T, n int) {
+	t.Helper()
+
+	if taken, released, double := s.counts(); taken-released != n || double != 0 {
+		t.Fatalf("slots: %d taken, %d released, %d released twice; want %d held", taken, released, double, n)
+	}
+}
+
+func TestAnEncodingLiveChannelWithNoFreeSlotIsBusyAndStartsNoFFmpeg(t *testing.T) {
+	slots := &fakeSlots{}
+	lh := newLiveHarness(t, func(lh *liveHarness) {
+		lh.codec = "mpeg2video"
+		lh.handle.slots = slots
+	})
+	relayURL := lh.open(xtream())
+
+	assertError(t, lh.postLive(relayURL, map[string]string{"stream_id": streamID}), http.StatusServiceUnavailable,
+		"busy")
+
+	if len(lh.ffmpeg.started()) != 0 {
+		t.Fatal("ffmpeg started with no free slot")
+	}
+
+	if open, _ := lh.conns.counts(); open != 0 {
+		t.Fatalf("%d upstream connections open after a busy answer", open)
+	}
+
+	lh.handle.mu.Lock()
+	for _, state := range lh.handle.sessions {
+		if state.current != nil {
+			t.Error("a busy channel stayed the session's current one")
+		}
+	}
+	lh.handle.mu.Unlock()
+
+	slots.assertHeld(t, 0)
+	lh.assertClean(relayURL)
+}
+
+func TestACopiedLiveChannelNeedsNoSlot(t *testing.T) {
+	slots := &fakeSlots{}
+	lh := newLiveHarness(t, func(lh *liveHarness) {
+		lh.handle.slots = slots
+	})
+
+	_, _, run := lh.startChannel()
+
+	if !slices.Contains(run.args, "copy") {
+		t.Fatalf("args = %q, want a copy", run.args)
+	}
+
+	if taken, _, _ := slots.counts(); taken != 0 {
+		t.Fatalf("a copied channel took %d slots", taken)
+	}
+}
+
+func TestALiveChannelGivesItsSlotBackHoweverItEnds(t *testing.T) {
+	slots := &fakeSlots{free: 1}
+	lh := newLiveHarness(t, func(lh *liveHarness) {
+		lh.codec = "mpeg2video"
+		lh.handle.slots = slots
+	})
+
+	// 1. Replaced: the one slot passes from the old channel to the new one.
+	relayURL, _, _ := lh.startChannel()
+	slots.assertHeld(t, 1)
+	lh.switchTo(relayURL, "5678")
+	slots.assertHeld(t, 1)
+
+	// 2. Stopped by DELETE live.
+	assertStatus(t, lh.do(http.MethodDelete, relayURL+"/live"), http.StatusNoContent)
+	slots.assertHeld(t, 0)
+
+	// 3. Idle.
+	lh.switchTo(relayURL, streamID)
+	slots.assertHeld(t, 1)
+	lh.advance(LiveIdleAfter)
+	lh.handle.sweep()
+	slots.assertHeld(t, 0)
+
+	// 4. ffmpeg exits by itself.
+	lh.switchTo(relayURL, streamID)
+	slots.assertHeld(t, 1)
+	_ = lh.lastRun().stdin.Close()
+	eventually(t, "the slot back once ffmpeg exited", func() bool { return slots.held() == 0 })
+
+	// 5. The session ends.
+	lh.switchTo(relayURL, streamID)
+	slots.assertHeld(t, 1)
+	assertStatus(t, lh.do(http.MethodDelete, relayURL), http.StatusNoContent)
+	slots.assertHeld(t, 0)
+
+	if taken, released, double := slots.counts(); taken != 5 || released != 5 || double != 0 {
+		t.Fatalf("slots: %d taken, %d released, %d twice; want 5, 5 and 0", taken, released, double)
+	}
+}
+
+func TestALiveStartForASessionThatEndedIsNotFoundAndOpensNothing(t *testing.T) {
+	lh := newLiveHarness(t)
+	relayURL := lh.open(xtream())
+
+	session, ok := lh.relay.find(strings.TrimPrefix(relayURL, lh.http.URL+"/v1/r/"))
+	if !ok {
+		t.Fatal("the open session was not found")
+	}
+
+	// The start resolved the session, which then ended before the start
+	// reached the channel table.
+	assertStatus(t, lh.do(http.MethodDelete, relayURL), http.StatusNoContent)
+
+	recorder := httptest.NewRecorder()
+	lh.handle.Start(recorder, httptest.NewRequest(http.MethodPost, relayURL+"/live",
+		strings.NewReader(`{"stream_id":"`+streamID+`"}`)), session)
+
+	if body := recorder.Body.String(); recorder.Code != http.StatusNotFound || body != `{"error":"not_found"}`+"\n" {
+		t.Fatalf("Start = %d %q, want 404 not_found", recorder.Code, body)
+	}
+
+	if len(lh.seen()) != 0 || len(lh.ffmpeg.started()) != 0 {
+		t.Fatal("a start for an ended session fetched or started ffmpeg")
+	}
+
+	lh.handle.mu.Lock()
+	entries := len(lh.handle.sessions)
+	lh.handle.mu.Unlock()
+
+	if entries != 0 {
+		t.Fatalf("%d live entries left for an ended session", entries)
+	}
+}
+
+func TestLiveStartAnswersOnlyOnceTheFirstSegmentExists(t *testing.T) {
+	lh := newLiveHarness(t, func(lh *liveHarness) {
+		lh.ffmpeg.holdSegments = true
+	})
+	relayURL := lh.open(xtream())
+
+	answer := make(chan *http.Response, 1)
+
+	go func() {
+		answer <- lh.postLive(relayURL, map[string]string{"stream_id": streamID})
+	}()
+
+	eventually(t, "ffmpeg", func() bool { return len(lh.ffmpeg.started()) == 1 })
+	run := lh.lastRun()
+
+	// 1. ffmpeg runs with no complete segment: no answer yet, and the idle
+	// sweep leaves the channel the start waits on.
+	lh.advance(LiveIdleAfter + time.Second)
+	lh.handle.sweep()
+
+	select {
+	case resp := <-answer:
+		t.Fatalf("POST live answered %d before the first segment", resp.StatusCode)
+	case <-time.After(200 * time.Millisecond):
+	}
+
+	if run.wasKilled() {
+		t.Fatal("the idle sweep stopped a channel its start waited on")
+	}
+
+	// 2. Segment 0 is complete once segment 1 opens.
+	run.writeSegment(t, 1)
+
+	resp := <-answer
+	assertStatus(t, resp, http.StatusOK)
+
+	var body struct {
+		HLSURL string `json:"hls_url"`
+	}
+
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil || body.HLSURL != relayURL+"/live/0/master.m3u8" {
+		t.Fatalf("hls_url = %q (%v), want live/0", body.HLSURL, err)
+	}
+}
+
+func TestALiveStartWithoutASegmentWithinItsBoundTimesOutAndStopsTheChannel(t *testing.T) {
+	lh := newLiveHarness(t, func(lh *liveHarness) {
+		lh.ffmpeg.holdSegments = true
+		lh.handle.firstWait = 300 * time.Millisecond
+	})
+	relayURL := lh.open(xtream())
+
+	began := time.Now()
+
+	assertError(t, lh.postLive(relayURL, map[string]string{"stream_id": streamID}), http.StatusGatewayTimeout,
+		"upstream_timeout")
+
+	if took := time.Since(began); took > 3*time.Second {
+		t.Fatalf("the timeout took %s, want about 300ms", took)
+	}
+
+	run := lh.lastRun()
+	if !run.wasKilled() || !run.exited() {
+		t.Fatal("the timed out channel's ffmpeg still runs")
+	}
+
+	if open, _ := lh.conns.counts(); open != 0 {
+		t.Fatalf("%d upstream connections open after the timeout", open)
+	}
+
+	if _, err := os.Stat(run.dir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the timed out channel's files stayed: %v", err)
+	}
+
+	assertError(t, lh.do(http.MethodGet, relayURL+"/live/0/master.m3u8"), http.StatusNotFound, "not_found")
+}
+
+func TestALiveChannelThatEndsBeforeItsFirstSegmentIsAnFFmpegFailure(t *testing.T) {
+	lh := newLiveHarness(t, func(lh *liveHarness) {
+		lh.ffmpeg.holdSegments = true
+	})
+	relayURL := lh.open(xtream())
+
+	answer := make(chan *http.Response, 1)
+
+	go func() {
+		answer <- lh.postLive(relayURL, map[string]string{"stream_id": streamID})
+	}()
+
+	eventually(t, "ffmpeg", func() bool { return len(lh.ffmpeg.started()) == 1 })
+	_ = lh.lastRun().stdin.Close()
+
+	assertError(t, <-answer, http.StatusInternalServerError, "ffmpeg_failed")
+
+	if open, _ := lh.conns.counts(); open != 0 {
+		t.Fatalf("%d upstream connections open after the failure", open)
+	}
+}
+
+func TestLiveWithAllowLANReachesTheProviderHostAndNoOtherPrivateHost(t *testing.T) {
+	lh := newLiveHarness(t, func(lh *liveHarness) {
+		lh.net.hosts["panel.example.test"] = "10.0.0.8"
+		lh.handle.policy.AllowLAN = true
+	})
+
+	// 1. The Xtream panel on the home network plays.
+	lh.startChannel()
+
+	// 2. An M3U entry on its playlist's host plays; one on another host that
+	// resolves private is refused.
+	relayURL := lh.open(m3u(""))
+
+	assertStatus(t, lh.postLive(relayURL, map[string]string{"entry_url": panel + "/ch/1.ts"}), http.StatusOK)
+	assertError(t, lh.postLive(relayURL, map[string]string{"entry_url": "http://private.example.test/1.ts"}),
+		http.StatusForbidden, "blocked_address")
+
+	if runs := lh.ffmpeg.started(); len(runs) != 2 {
+		t.Fatalf("ffmpeg started %d times, want twice", len(runs))
+	}
+
+	lh.assertClean(relayURL)
 }
 
 // TestLiveThroughRealFFmpeg pipes a generated channel through the real

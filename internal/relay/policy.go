@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"strings"
 	"syscall"
 	"time"
 )
@@ -47,6 +48,11 @@ var cgnat = netip.MustParsePrefix("100.64.0.0/10")
 // systems.
 var thisNetwork = netip.MustParsePrefix("0.0.0.0/8")
 
+// siteLocal is fec0::/10, the deprecated IPv6 site-local range: a home
+// network's address like ULA, so it is denied by default and opened only where
+// LAN is allowed.
+var siteLocal = netip.MustParsePrefix("fec0::/10")
+
 var broadcast = netip.MustParseAddr("255.255.255.255")
 
 // The IPv6 forms that carry an IPv4 address a translator or a tunnel
@@ -71,8 +77,10 @@ type DialFunc func(ctx context.Context, network, address string) (net.Conn, erro
 // into the worker's network.
 type Policy struct {
 	// AllowLAN is the owner's relay-allow-lan: it opens loopback, RFC 1918,
-	// link-local, CGNAT, ULA and NAT64 local-use addresses for a provider on
-	// the home network.
+	// link-local, CGNAT, ULA, site-local and NAT64 local-use addresses for a
+	// provider on the home network, and only for the host the request context
+	// names through WithLANHost; every other host, a redirect target included,
+	// keeps the public-only verdict.
 	// Unspecified, multicast and broadcast addresses stay denied.
 	AllowLAN bool
 	// Resolve looks a host name up; nil is the system resolver.
@@ -82,33 +90,64 @@ type Policy struct {
 	Dial DialFunc
 }
 
-// Allows reports whether a fetch may connect to addr. An IPv4-mapped IPv6
+type ctxKey int
+
+const (
+	lanHostKey ctxKey = iota
+	lanVerdictKey
+)
+
+// WithLANHost names the one host a fetch made with the returned context may
+// reach on the home network when Policy.AllowLAN is on. host is written as
+// net.SplitHostPort reads it from the request's address: the host name, or an
+// IP literal with no brackets; it is compared without regard to case, so the
+// caller passes the provider host the same way the request URL spells it.
+func WithLANHost(ctx context.Context, host string) context.Context {
+	return context.WithValue(ctx, lanHostKey, host)
+}
+
+// lanVerdict is whether host, the host about to be dialed, is the one the
+// context named through WithLANHost and the owner allowed LAN.
+func (p Policy) lanVerdict(ctx context.Context, host string) bool {
+	lanHost, ok := ctx.Value(lanHostKey).(string)
+
+	return p.AllowLAN && ok && strings.EqualFold(host, lanHost)
+}
+
+// Allows reports whether a fetch may connect to addr, as it would to a host
+// the owner opened LAN for when AllowLAN is on. An IPv4-mapped IPv6
 // address is judged as the IPv4 address it carries, and a NAT64 well-known,
 // 6to4 or IPv4-compatible one as itself and as the IPv4 address it carries.
 // The NAT64 local-use prefix is a local network, like ULA: where its
 // operator put the IPv4 is not knowable from the address.
 func (p Policy) Allows(addr netip.Addr) bool {
+	return allows(addr, p.AllowLAN)
+}
+
+// allows is Allows with the LAN verdict passed in: lan opens the home
+// network's addresses.
+func allows(addr netip.Addr, lan bool) bool {
 	// A zone would keep the address out of every prefix check below.
 	addr = addr.Unmap().WithZone("")
 
-	if embedded, ok := embeddedIPv4(addr); ok && !p.allows(embedded) {
+	if embedded, ok := embeddedIPv4(addr); ok && !verdict(embedded, lan) {
 		return false
 	}
 
-	return p.allows(addr)
+	return verdict(addr, lan)
 }
 
-func (p Policy) allows(addr netip.Addr) bool {
+func verdict(addr netip.Addr, lan bool) bool {
 	switch {
 	case !addr.IsValid(), addr.IsUnspecified(), thisNetwork.Contains(addr), addr == broadcast,
 		addr.IsMulticast(), addr.IsInterfaceLocalMulticast(), addr.IsLinkLocalMulticast():
 		return false
-	case p.AllowLAN:
+	case lan:
 		return true
 	}
 
 	return !addr.IsLoopback() && !addr.IsPrivate() && !addr.IsLinkLocalUnicast() && !cgnat.Contains(addr) &&
-		!nat64LocalUse.Contains(addr)
+		!nat64LocalUse.Contains(addr) && !siteLocal.Contains(addr)
 }
 
 // embeddedIPv4 is the IPv4 address a NAT64 well-known, 6to4 or
@@ -134,8 +173,9 @@ func embeddedIPv4(addr netip.Addr) (netip.Addr, bool) {
 
 // Client is an http.Client that holds every request and redirect hop to the
 // policy: GET or HEAD over http or https, no userinfo, Cookie or
-// Authorization, no proxy, no cookie jar, at most MaxRedirects redirects.
-// The caller sets the deadline through the request context.
+// Authorization, no proxy, no cookie jar, no Referer on a redirect hop, at
+// most MaxRedirects redirects.
+// The caller sets the deadline, and the LAN host, through the request context.
 func (p Policy) Client() *http.Client {
 	return p.client(nil)
 }
@@ -169,6 +209,10 @@ func (p Policy) client(hop func(req *http.Request, via []*http.Request) error) *
 	return &http.Client{
 		Transport: guard{next: transport},
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			// Go sets Referer from the previous hop's URL, and an Xtream live
+			// URL carries the login in its path.
+			req.Header.Del("Referer")
+
 			if len(via) > MaxRedirects {
 				return ErrTooManyRedirects
 			}
@@ -197,8 +241,10 @@ func (p Policy) dialContext(ctx context.Context, network, address string) (net.C
 		return nil, err
 	}
 
+	lan := p.lanVerdict(ctx, host)
+
 	for _, addr := range addrs {
-		if !p.Allows(addr) {
+		if !allows(addr, lan) {
 			return nil, ErrBlockedAddress
 		}
 	}
@@ -206,10 +252,14 @@ func (p Policy) dialContext(ctx context.Context, network, address string) (net.C
 	dial := p.Dial
 	if dial == nil {
 		dial = (&net.Dialer{
-			Timeout: dialTimeout,
-			Control: p.control,
+			Timeout:        dialTimeout,
+			ControlContext: controlContext,
 		}).DialContext
 	}
+
+	// The connect-time check reads the verdict from the context the dialer
+	// hands it.
+	ctx = context.WithValue(ctx, lanVerdictKey, lan)
 
 	var last error
 
@@ -253,11 +303,14 @@ func (p Policy) lookup(ctx context.Context, host string) ([]netip.Addr, error) {
 	return addrs, nil
 }
 
-// control is the net.Dialer hook: it sees the address the socket is about to
-// connect to, whatever resolved it.
-func (p Policy) control(_, address string, _ syscall.RawConn) error {
+// controlContext is the net.Dialer hook: it sees the address the socket is
+// about to connect to, whatever resolved it, and judges it with the verdict
+// dialContext put in ctx.
+func controlContext(ctx context.Context, _, address string, _ syscall.RawConn) error {
+	lan, _ := ctx.Value(lanVerdictKey).(bool)
+
 	target, err := netip.ParseAddrPort(address)
-	if err != nil || !p.Allows(target.Addr()) {
+	if err != nil || !allows(target.Addr(), lan) {
 		return ErrBlockedAddress
 	}
 
