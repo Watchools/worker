@@ -11,6 +11,7 @@ import (
 	"net/netip"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 )
 
@@ -629,6 +630,46 @@ func TestRelayAllowLANDoesNotOpenAnotherHostThatResolvesPrivate(t *testing.T) {
 	for _, dial := range fake.dials() {
 		if strings.HasPrefix(dial, "10.0.0.5:") {
 			t.Fatalf("dialed %v, want the LAN host alone", fake.dials())
+		}
+	}
+}
+
+func TestTheSharedClientDialsForEveryFetch(t *testing.T) {
+	var opened atomic.Int32
+
+	upstream := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "ok")
+	}))
+	upstream.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			opened.Add(1)
+		}
+	}
+	upstream.Start()
+	t.Cleanup(upstream.Close)
+
+	for _, tc := range []struct {
+		name   string
+		client *http.Client
+		want   int32
+	}{
+		{"Client", Policy{AllowLAN: true}.Client(), 1},
+		{"SharedClient", Policy{AllowLAN: true}.SharedClient(), 2},
+	} {
+		opened.Store(0)
+
+		for range 2 {
+			resp, err := getAsLANHost(t, tc.client, upstream.URL)
+			if err != nil {
+				t.Fatalf("%s: %v", tc.name, err)
+			}
+
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+		}
+
+		if got := opened.Load(); got != tc.want {
+			t.Fatalf("%s opened %d connections for two fetches, want %d", tc.name, got, tc.want)
 		}
 	}
 }

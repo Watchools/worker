@@ -182,8 +182,10 @@ type Config struct {
 // It is safe for concurrent use.
 type Relay struct {
 	verifier *grant.Verifier
-	// client fetches the M3U guide, which may live on any public host; bound
-	// fetches the api and playlist routes, which never leave the grant's host.
+	// client fetches the M3U guide, which may live on any public host, and
+	// keeps no idle connection, since one session's LAN verdict must not ride
+	// into another's fetch; bound fetches the api and playlist routes, which
+	// never leave the grant's host.
 	client   *http.Client
 	bound    *http.Client
 	now      func() time.Time
@@ -207,7 +209,7 @@ type Relay struct {
 func New(config Config) *Relay {
 	r := &Relay{
 		verifier:      config.Verifier,
-		client:        config.Policy.Client(),
+		client:        config.Policy.SharedClient(),
 		bound:         config.Policy.BoundClient(),
 		now:           config.Now,
 		log:           config.Logger,

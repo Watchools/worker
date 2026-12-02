@@ -102,6 +102,7 @@ const (
 // net.SplitHostPort reads it from the request's address: the host name, or an
 // IP literal with no brackets; it is compared without regard to case, so the
 // caller passes the provider host the same way the request URL spells it.
+// The scope is the host, every port of it: the owner opened that machine.
 func WithLANHost(ctx context.Context, host string) context.Context {
 	return context.WithValue(ctx, lanHostKey, host)
 }
@@ -177,7 +178,15 @@ func embeddedIPv4(addr netip.Addr) (netip.Addr, bool) {
 // most MaxRedirects redirects.
 // The caller sets the deadline, and the LAN host, through the request context.
 func (p Policy) Client() *http.Client {
-	return p.client(nil)
+	return p.client(nil, true)
+}
+
+// SharedClient is Client for fetches made on behalf of many sessions: it
+// keeps no idle connection, so every fetch dials and is judged by its own
+// context's LAN host, never riding a connection a fetch with another LAN host
+// opened.
+func (p Policy) SharedClient() *http.Client {
+	return p.client(nil, false)
 }
 
 // BoundClient is Client for a fetch bound to one provider host: a redirect
@@ -190,15 +199,16 @@ func (p Policy) BoundClient() *http.Client {
 		}
 
 		return nil
-	})
+	}, true)
 }
 
 // client builds the policy's client; hop, when set, judges each redirect
-// the hop count allows.
-func (p Policy) client(hop func(req *http.Request, via []*http.Request) error) *http.Client {
+// the hop count allows, and pooled keeps idle connections for reuse.
+func (p Policy) client(hop func(req *http.Request, via []*http.Request) error, pooled bool) *http.Client {
 	transport := &http.Transport{
 		Proxy:                 nil,
 		DialContext:           p.dialContext,
+		DisableKeepAlives:     !pooled,
 		ForceAttemptHTTP2:     true,
 		TLSHandshakeTimeout:   handshakeTimeout,
 		MaxIdleConns:          16,

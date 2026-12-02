@@ -79,8 +79,8 @@ type Config struct {
 	// server closes it on Close. Nil builds one from Capability, CacheRoot,
 	// Start, Keyframes and Now.
 	Transcodes *transcode.Manager
-	// RelayAllowLAN is the owner's relay-allow-lan: relay fetches may reach
-	// the home network.
+	// RelayAllowLAN is the owner's relay-allow-lan: a relay session's fetches
+	// to its own provider host may reach the home network.
 	RelayAllowLAN bool
 	// Live serves the relay's live channels; nil answers their routes 501.
 	Live relay.LiveHandler

@@ -82,7 +82,7 @@ commands:
   unpair     delete the worker from the cloud and forget the pairing [--yes]
   roots      list | add <dir> | remove <dir>: the folders the worker may expose
   config     get <key> | set <key> <value>: name, rescan-interval, cloud or
-               relay-allow-lan (true lets the IPTV relay reach the home network)
+               relay-allow-lan (true lets the IPTV relay reach a provider on the home network)
   doctor     check the tools, the admin socket, the cloud and the roots
   update     replace this binary with the latest release [--version <vX>] [--check]
   version    print the version and protocol
@@ -109,7 +109,7 @@ run flags:
                       it off (default $` + rescanIntervalEnv + `, else 30m)
   --name <name>       name shown in the app (default $` + nameEnv + `, else the
                       host name)
-  --relay-allow-lan   let the IPTV relay fetch from loopback and private addresses
+  --relay-allow-lan   let the IPTV relay reach its provider on the home network
                       (default $` + relayAllowLANEnv + `, else false); $` + corsOriginsEnv + `
                       adds web origins, comma separated, to the cloud's
   --admin <path>      admin socket for status, pair and unpair (default

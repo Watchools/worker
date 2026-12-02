@@ -141,8 +141,10 @@ type Live struct {
 	// fails with it.
 	clearErr error
 
-	headBytes   int
-	wait        time.Duration
+	headBytes int
+	wait      time.Duration
+	// openTimeout bounds the whole open, from the upstream fetch through the
+	// head read and probe to ffmpeg's start; it reuses Timeout's 30 s.
 	openTimeout time.Duration
 	// firstWait bounds a Start, from its first step to its answer.
 	firstWait time.Duration
