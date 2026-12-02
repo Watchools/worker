@@ -417,7 +417,18 @@ func TestABadGrantIsA401(t *testing.T) {
 	replayed := h.post(map[string]any{"grant": raw, "credential": xtream()})
 	assertError(t, replayed, http.StatusUnauthorized, "replayed")
 
-	tampered := h.post(map[string]any{"grant": raw[:len(raw)-2] + "AA", "credential": xtream()})
+	// Change one signature character well inside the segment: the last ones
+	// carry the zero top bits of the Ed25519 scalar, so overwriting them can
+	// leave the signature as it was.
+	at := len(raw) - 20
+	swap := byte('A')
+
+	if raw[at] == swap {
+		swap = 'B'
+	}
+
+	tamperedGrant := raw[:at] + string(swap) + raw[at+1:]
+	tampered := h.post(map[string]any{"grant": tamperedGrant, "credential": xtream()})
 	assertError(t, tampered, http.StatusUnauthorized, "bad_signature")
 }
 
