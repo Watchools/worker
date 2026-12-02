@@ -16,6 +16,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 
@@ -26,7 +27,9 @@ const (
 	// MaxBytes caps one relayed API, playlist or guide answer: 64 MiB.
 	MaxBytes = 64 << 20
 
-	// Timeout is the deadline of one relayed fetch, its body included.
+	// Timeout is how long a relayed request waits for the upstream's answer
+	// headers, and how long a body may stall with no byte read. A body that
+	// keeps moving has no total deadline.
 	Timeout = 30 * time.Second
 
 	// SessionLifetime is how long a relay session, and the credential it
@@ -100,6 +103,16 @@ type Session struct {
 	// stopExpiry disarms the expiry timer, which holds the session and so
 	// its credential; Relay.mu guards setting it.
 	stopExpiry func() bool
+	// ended is set before the live handler's End runs, so a live start that
+	// resolved the session just before it ended can refuse to open a channel
+	// nobody will stop.
+	ended atomic.Bool
+}
+
+// Ended reports whether the session has ended. It turns true before
+// LiveHandler.End is called and never turns back.
+func (s *Session) Ended() bool {
+	return s.ended.Load()
 }
 
 // ID is the session's internal id, the only name a log line may use.
@@ -169,8 +182,10 @@ type Config struct {
 // It is safe for concurrent use.
 type Relay struct {
 	verifier *grant.Verifier
-	// client fetches the M3U guide, which may live on any public host; bound
-	// fetches the api and playlist routes, which never leave the grant's host.
+	// client fetches the M3U guide, which may live on any public host, and
+	// keeps no idle connection, since one session's LAN verdict must not ride
+	// into another's fetch; bound fetches the api and playlist routes, which
+	// never leave the grant's host.
 	client   *http.Client
 	bound    *http.Client
 	now      func() time.Time
@@ -178,7 +193,10 @@ type Relay struct {
 	base     func(r *http.Request) string
 	live     LiveHandler
 	maxBytes int64
-	timeout  time.Duration
+	// headerTimeout bounds the wait for the upstream's response headers;
+	// idleTimeout bounds one wait for the next body bytes.
+	headerTimeout time.Duration
+	idleTimeout   time.Duration
 	// afterFunc arms a session's expiry and returns its stop; tests replace
 	// time.AfterFunc here.
 	afterFunc func(d time.Duration, fire func()) func() bool
@@ -190,15 +208,16 @@ type Relay struct {
 // New builds the Relay for config.
 func New(config Config) *Relay {
 	r := &Relay{
-		verifier: config.Verifier,
-		client:   config.Policy.Client(),
-		bound:    config.Policy.BoundClient(),
-		now:      config.Now,
-		log:      config.Logger,
-		base:     config.Base,
-		live:     config.Live,
-		maxBytes: MaxBytes,
-		timeout:  Timeout,
+		verifier:      config.Verifier,
+		client:        config.Policy.SharedClient(),
+		bound:         config.Policy.BoundClient(),
+		now:           config.Now,
+		log:           config.Logger,
+		base:          config.Base,
+		live:          config.Live,
+		maxBytes:      MaxBytes,
+		headerTimeout: Timeout,
+		idleTimeout:   Timeout,
 		afterFunc: func(d time.Duration, fire func()) func() bool {
 			return time.AfterFunc(d, fire).Stop
 		},
@@ -295,8 +314,9 @@ func (r *Relay) openSession(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
-	// 2. Verify; only a relay grant opens a relay session.
-	claims, err := r.verifier.Verify(body.Grant, grant.KindRelay)
+	// 2. Check the grant without spending it; only a relay grant opens a relay
+	// session.
+	claims, err := r.verifier.Check(body.Grant, grant.KindRelay)
 	if err != nil {
 		status := http.StatusUnauthorized
 		if errors.Is(err, grant.ErrKind) {
@@ -309,14 +329,22 @@ func (r *Relay) openSession(w http.ResponseWriter, req *http.Request) {
 	}
 
 	// 3. The credential must be for the provider host the cloud signed; the
-	// guide alone may live elsewhere, under the dial policy.
+	// guide alone may live elsewhere, under the dial policy. A grant turned
+	// away here is still unspent, so the app can retry it with the right host.
 	if claimed, ok := canonicalHost(claims.Host); !ok || claimed != hostOf(base) {
 		writeError(w, http.StatusForbidden, "wrong_host")
 
 		return
 	}
 
-	// 4. Hold the credential in memory under a fresh token.
+	// 4. Spend the jti last: a grant opens one session, and a replay stops here.
+	if err := r.verifier.Spend(claims); err != nil {
+		writeError(w, http.StatusUnauthorized, grant.ErrorCode(err))
+
+		return
+	}
+
+	// 5. Hold the credential in memory under a fresh token.
 	now := r.now()
 	token := base64.RawURLEncoding.EncodeToString(randomBytes(tokenBytes))
 	session := &Session{
@@ -509,6 +537,7 @@ func (r *Relay) find(token string) (*Session, bool) {
 func (r *Relay) ended(sessions []*Session) {
 	for _, session := range sessions {
 		session.stopExpiry()
+		session.ended.Store(true)
 		r.live.End(session)
 		r.log.Printf("Relay session %s ended.", session.id)
 	}
@@ -627,8 +656,11 @@ func (r *Relay) guide(w http.ResponseWriter, req *http.Request, session *Session
 }
 
 // fetch streams target to w through client, under the dial policy, the byte
-// cap and the deadline. A failure answers its code and logs the route and the
-// code, never the error itself: a url.Error carries the URL, login included.
+// cap and two deadlines: one until the upstream's headers arrive, then an idle
+// one that runs only while a body read waits. There is no total deadline, so a
+// large answer over a slow link arrives whole. A failure answers its code and
+// logs the route and the code, never the error itself: a url.Error carries the
+// URL, login included.
 func (r *Relay) fetch(
 	w http.ResponseWriter,
 	req *http.Request,
@@ -638,9 +670,10 @@ func (r *Relay) fetch(
 	target *url.URL,
 ) {
 	// 1. Build the upstream request from nothing the client sent but the
-	// method, so no header of the browser reaches the provider.
-	ctx, cancel := context.WithTimeout(req.Context(), r.timeout)
-	defer cancel()
+	// method, so no header of the browser reaches the provider. The provider's
+	// host is the one a home-network address may be dialed for, on every route.
+	ctx, cancel := context.WithCancelCause(WithLANHost(req.Context(), session.base.Hostname()))
+	defer cancel(nil)
 
 	upstream, err := http.NewRequestWithContext(ctx, req.Method, target.String(), nil)
 	if err != nil {
@@ -653,8 +686,13 @@ func (r *Relay) fetch(
 		upstream.Header.Set("User-Agent", session.userAgent)
 	}
 
-	// 2. Fetch; refuse a status or a declared length the relay will not pass.
+	// 2. Fetch, giving the upstream the header timeout to answer; refuse a
+	// status or a declared length the relay will not pass.
+	headerTimer := time.AfterFunc(r.headerTimeout, func() { cancel(errHeaderTimeout) })
 	resp, err := client.Do(upstream)
+
+	headerTimer.Stop()
+
 	if err != nil {
 		status, code := fetchError(ctx, err)
 		r.fail(w, session, route, status, code)
@@ -675,17 +713,25 @@ func (r *Relay) fetch(
 		return
 	}
 
-	// 3. Stream the body through. Past the cap, or on a read error, the
-	// answer is cut so the client never takes a partial body for a whole one.
+	// 3. Stream the body through. Past the cap, on a read error or when the
+	// body stalls, the answer is cut so the client never takes a partial body
+	// for a whole one.
 	if contentType := resp.Header.Get("Content-Type"); contentType != "" {
 		w.Header().Set("Content-Type", contentType)
 	}
 
 	w.WriteHeader(http.StatusOK)
 
-	copied, err := io.Copy(w, io.LimitReader(resp.Body, r.maxBytes))
+	body := &idleReader{
+		body:    resp.Body,
+		timeout: r.idleTimeout,
+		timer:   time.AfterFunc(r.idleTimeout, func() { cancel(errIdleTimeout) }),
+	}
+	defer body.timer.Stop()
+
+	copied, err := io.Copy(w, io.LimitReader(body, r.maxBytes))
 	if err == nil && copied == r.maxBytes {
-		if n, _ := resp.Body.Read(make([]byte, 1)); n > 0 {
+		if n, _ := body.Read(make([]byte, 1)); n > 0 {
 			err = errTooLarge
 		}
 	}
@@ -697,7 +743,31 @@ func (r *Relay) fetch(
 	}
 }
 
-var errTooLarge = errors.New("relay: answer over the cap")
+var (
+	errTooLarge = errors.New("relay: answer over the cap")
+
+	// errHeaderTimeout and errIdleTimeout are the causes a fetch's context is
+	// cancelled with when the upstream sends no headers, or stalls a body.
+	errHeaderTimeout = errors.New("relay: upstream sent no headers in time")
+	errIdleTimeout   = errors.New("relay: upstream body stalled")
+)
+
+// idleReader runs timer for as long as a Read on body waits. The timer is
+// stopped between reads, so a slow client of the relay, which is not the
+// upstream's stall, never trips it.
+type idleReader struct {
+	body    io.Reader
+	timeout time.Duration
+	timer   *time.Timer
+}
+
+func (i *idleReader) Read(p []byte) (int, error) {
+	i.timer.Reset(i.timeout)
+	n, err := i.body.Read(p)
+	i.timer.Stop()
+
+	return n, err
+}
 
 func (r *Relay) fail(w http.ResponseWriter, session *Session, route string, status int, code string) {
 	r.log.Printf("Relay session %s: %s fetch failed: %s.", session.id, route, code)
@@ -715,7 +785,7 @@ func fetchError(ctx context.Context, err error) (int, string) {
 		return http.StatusForbidden, "blocked_redirect"
 	case errors.Is(err, ErrTooManyRedirects):
 		return http.StatusBadGateway, "too_many_redirects"
-	case errors.Is(ctx.Err(), context.DeadlineExceeded):
+	case errors.Is(context.Cause(ctx), errHeaderTimeout):
 		return http.StatusGatewayTimeout, "upstream_timeout"
 	default:
 		return http.StatusBadGateway, "upstream_unreachable"

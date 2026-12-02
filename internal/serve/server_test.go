@@ -847,6 +847,27 @@ func TestEveryRouteIsNoStore(t *testing.T) {
 	assertStatus(t, h.do(http.MethodDelete, h.http.URL+"/v1/ping", nil), http.StatusMethodNotAllowed)
 }
 
+func TestEveryAnswerIsNoSniff(t *testing.T) {
+	h := newHarness(t)
+	h.setWebOrigins(webOrigin)
+
+	cases := map[string]*http.Response{
+		"an ordinary route": h.do(http.MethodGet, h.http.URL+"/v1/ping", nil),
+		"a mux 404":         h.do(http.MethodGet, h.http.URL+"/nope", nil),
+		"a mux 405":         h.do(http.MethodDelete, h.http.URL+"/v1/ping", nil),
+		"a CORS preflight": h.do(http.MethodOptions, h.http.URL+"/v1/relay/sessions", map[string]string{
+			"Origin":                        webOrigin,
+			"Access-Control-Request-Method": http.MethodPost,
+		}),
+	}
+
+	for name, resp := range cases {
+		if got := resp.Header.Get("X-Content-Type-Options"); got != "nosniff" {
+			t.Errorf("X-Content-Type-Options = %q on %s (%d), want nosniff", got, name, resp.StatusCode)
+		}
+	}
+}
+
 func TestSessionLifetimeFollowsTheDuration(t *testing.T) {
 	cases := []struct {
 		name     string
@@ -1856,6 +1877,27 @@ func (l *stubLive) Serve(w http.ResponseWriter, _ *http.Request, _ *relay.Sessio
 
 func (l *stubLive) End(*relay.Session) {
 	l.record("end")
+}
+
+func TestAServerRunsAndClosesTheTranscodeManagerItIsGiven(t *testing.T) {
+	transcodes := transcode.NewManager(transcode.Config{
+		CacheRoot: t.TempDir(),
+	})
+
+	server := New(Config{
+		CacheRoot:  t.TempDir(),
+		Transcodes: transcodes,
+	})
+
+	if server.transcodes != transcodes {
+		t.Fatal("the server built its own transcode manager")
+	}
+
+	server.Close()
+
+	if _, ok := transcodes.TakeSlot(); ok {
+		t.Fatal("a slot was free after the server closed its transcode manager")
+	}
 }
 
 func TestDeleteEndsAPlaybackSessionAndFreesItsTranscodeSlot(t *testing.T) {

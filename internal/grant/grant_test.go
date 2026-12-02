@@ -487,6 +487,73 @@ func TestVerifyRefusesAKindTheCallerDoesNotAcceptWithoutSpendingTheJTI(t *testin
 	}
 }
 
+func TestCheckReturnsTheClaimsWithoutSpendingTheJTI(t *testing.T) {
+	key := newTestKey(t)
+	now := issuedAt
+	verifier := newVerifier(&now, key.cloudKey())
+	raw := sign(t, key, relayClaims(key))
+
+	claims, err := verifier.Check(raw, KindRelay)
+	if err != nil {
+		t.Fatalf("Check: %v", err)
+	}
+
+	if claims.Kind != KindRelay || claims.JTI != relayClaims(key).JTI {
+		t.Fatalf("Check claims = %+v, want the relay grant", claims)
+	}
+
+	if _, err := verifier.Check(raw, KindRelay); err != nil {
+		t.Fatalf("a second Check must not see a spent jti: %v", err)
+	}
+
+	if _, err := verifier.Verify(raw, KindRelay); err != nil {
+		t.Fatalf("Verify after Check: %v", err)
+	}
+}
+
+func TestSpendAfterCheckSpendsTheJTI(t *testing.T) {
+	key := newTestKey(t)
+	now := issuedAt
+	verifier := newVerifier(&now, key.cloudKey())
+	raw := sign(t, key, validClaims(key))
+
+	claims, err := verifier.Check(raw)
+	if err != nil {
+		t.Fatalf("Check: %v", err)
+	}
+
+	if err := verifier.Spend(claims); err != nil {
+		t.Fatalf("first Spend: %v", err)
+	}
+
+	if err := verifier.Spend(claims); !errors.Is(err, ErrReplay) {
+		t.Fatalf("second Spend: err = %v, want ErrReplay", err)
+	}
+
+	if _, err := verifier.Verify(raw); !errors.Is(err, ErrReplay) {
+		t.Fatalf("Verify after Spend: err = %v, want ErrReplay", err)
+	}
+}
+
+func TestCheckOfARefusedGrantSpendsNothing(t *testing.T) {
+	key := newTestKey(t)
+	attacker := newTestKey(t)
+	now := issuedAt
+	verifier := newVerifier(&now, key.cloudKey())
+
+	if _, err := verifier.Check(sign(t, attacker, validClaims(key))); !errors.Is(err, ErrSignature) {
+		t.Fatalf("forged Check: err = %v, want ErrSignature", err)
+	}
+
+	if _, err := verifier.Check(sign(t, key, relayClaims(key)), KindFile); !errors.Is(err, ErrKind) {
+		t.Fatalf("relay grant Check for a file session: err = %v, want ErrKind", err)
+	}
+
+	if got := verifier.spentCount(); got != 0 {
+		t.Fatalf("spent jtis after refused Checks = %d, want 0", got)
+	}
+}
+
 func TestErrorCodeNamesEveryTypedFailure(t *testing.T) {
 	cases := map[error]string{
 		ErrSignature:  "bad_signature",

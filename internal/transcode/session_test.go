@@ -828,6 +828,101 @@ func TestVideoTranscodesAreCappedByTheSlots(t *testing.T) {
 	h.openSession(transcodePlay())
 }
 
+func TestATakenSlotCountsAgainstTheSameCapAsTranscodes(t *testing.T) {
+	h := newSessionHarness(t, videotoolbox)
+	h.manager.slots = 2
+
+	for range 2 {
+		if _, ok := h.manager.TakeSlot(); !ok {
+			t.Fatal("TakeSlot with a free slot = false, want true")
+		}
+	}
+
+	if _, ok := h.manager.TakeSlot(); ok {
+		t.Fatal("third TakeSlot on two slots = true, want false")
+	}
+
+	if _, err := h.tryOpen(transcodePlay()); !errors.Is(err, ErrBusy) {
+		t.Fatalf("transcode with every slot taken = %v, want ErrBusy", err)
+	}
+
+	// A remux takes no slot.
+	h.openSession(remuxPlay())
+}
+
+func TestReleasingATakenSlotTwiceFreesOneSlotOnly(t *testing.T) {
+	h := newSessionHarness(t, videotoolbox)
+	h.manager.slots = 2
+
+	release, ok := h.manager.TakeSlot()
+	if !ok {
+		t.Fatal("first TakeSlot = false, want true")
+	}
+
+	if _, ok := h.manager.TakeSlot(); !ok {
+		t.Fatal("second TakeSlot = false, want true")
+	}
+
+	release()
+	release()
+
+	if _, ok := h.manager.TakeSlot(); !ok {
+		t.Fatal("TakeSlot after one release = false, want true")
+	}
+
+	if _, ok := h.manager.TakeSlot(); ok {
+		t.Fatal("TakeSlot after a double release freed two slots, want one")
+	}
+}
+
+func TestATranscodeStartsOnceATakenSlotIsReleased(t *testing.T) {
+	h := newSessionHarness(t, x264)
+
+	release, ok := h.manager.TakeSlot()
+	if !ok {
+		t.Fatal("TakeSlot = false, want true")
+	}
+
+	if _, err := h.tryOpen(transcodePlay()); !errors.Is(err, ErrBusy) {
+		t.Fatalf("transcode on a taken slot = %v, want ErrBusy", err)
+	}
+
+	release()
+
+	h.openSession(transcodePlay())
+}
+
+func TestNoSlotCanBeTakenAfterClose(t *testing.T) {
+	h := newSessionHarness(t, videotoolbox)
+
+	h.manager.Close()
+
+	if _, ok := h.manager.TakeSlot(); ok {
+		t.Fatal("TakeSlot after Close = true, want false")
+	}
+}
+
+func TestReleasingATakenSlotAfterCloseIsHarmless(t *testing.T) {
+	h := newSessionHarness(t, videotoolbox)
+
+	release, ok := h.manager.TakeSlot()
+	if !ok {
+		t.Fatal("TakeSlot = false, want true")
+	}
+
+	h.manager.Close()
+	release()
+	release()
+
+	h.manager.mu.Lock()
+	used := h.manager.used
+	h.manager.mu.Unlock()
+
+	if used != 0 {
+		t.Fatalf("used after release past Close = %d, want 0", used)
+	}
+}
+
 func TestSlotsFollowTheMeasuredEncoders(t *testing.T) {
 	cases := []struct {
 		name     string

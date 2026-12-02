@@ -11,6 +11,7 @@ import (
 	"net/netip"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 )
 
@@ -121,6 +122,8 @@ func TestPolicyRefusesPrivateAndSpecialAddresses(t *testing.T) {
 		"100.127.255.255",
 		"fc00::1",
 		"fd12:3456::1",
+		"fec0::1",
+		"feff:ffff::1",
 		"0.0.0.0",
 		"0.1.2.3",
 		"::",
@@ -164,6 +167,7 @@ func TestRelayAllowLANOpensTheHomeNetworkButNotBroadcastOrMulticast(t *testing.T
 		"127.0.0.1",
 		"169.254.1.1",
 		"fd12:3456::1",
+		"fec0::1",
 		"::ffff:10.0.0.1",
 	} {
 		if !lan.Allows(netip.MustParseAddr(raw)) {
@@ -216,7 +220,7 @@ func TestRelayAllowLANLetsAHomeNetworkProviderThrough(t *testing.T) {
 		"panel.example.test": "192.168.1.1",
 	})
 
-	resp, err := get(t, fake.policy(true).Client(), "http://panel.example.test:8080/player_api.php")
+	resp, err := getAsLANHost(t, fake.policy(true).Client(), "http://panel.example.test:8080/player_api.php")
 	if err != nil {
 		t.Fatalf("GET: %v", err)
 	}
@@ -452,16 +456,237 @@ func TestTheRealDialerChecksTheAddressItConnectsTo(t *testing.T) {
 		t.Fatalf("loopback literal: err = %v, want ErrBlockedAddress", err)
 	}
 
-	resp, err := get(t, Policy{AllowLAN: true}.Client(), upstream.URL)
+	resp, err := getAsLANHost(t, Policy{AllowLAN: true}.Client(), upstream.URL)
 	if err != nil || resp.StatusCode != http.StatusOK {
 		t.Fatalf("loopback with relay-allow-lan: %v, %v; want 200", resp, err)
 	}
 
-	if err := (Policy{}).control("tcp4", "10.0.0.1:80", nil); !errors.Is(err, ErrBlockedAddress) {
-		t.Fatalf("control(10.0.0.1) = %v, want ErrBlockedAddress", err)
+	publicOnly := context.WithValue(t.Context(), lanVerdictKey, false)
+
+	if err := controlContext(publicOnly, "tcp4", "10.0.0.1:80", nil); !errors.Is(err, ErrBlockedAddress) {
+		t.Fatalf("controlContext(10.0.0.1) = %v, want ErrBlockedAddress", err)
 	}
 
-	if err := (Policy{}).control("tcp4", publicIP+":80", nil); err != nil {
-		t.Fatalf("control(public) = %v, want nil", err)
+	if err := controlContext(publicOnly, "tcp4", publicIP+":80", nil); err != nil {
+		t.Fatalf("controlContext(public) = %v, want nil", err)
+	}
+}
+
+func TestARedirectHopCarriesNoReferer(t *testing.T) {
+	var (
+		mu       sync.Mutex
+		referers = map[string]string{}
+	)
+
+	var upstream *httptest.Server
+
+	upstream = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		referers[r.URL.Path] = r.Header.Get("Referer")
+		mu.Unlock()
+
+		if r.URL.Path == "/live/user/secret/1.ts" {
+			http.Redirect(w, r, upstream.URL+"/end", http.StatusFound)
+
+			return
+		}
+
+		_, _ = io.WriteString(w, "end")
+	}))
+	t.Cleanup(upstream.Close)
+
+	policy := Policy{AllowLAN: true}
+
+	for name, client := range map[string]*http.Client{
+		"free":  policy.Client(),
+		"bound": policy.BoundClient(),
+	} {
+		resp, err := getAsLANHost(t, client, upstream.URL+"/live/user/secret/1.ts")
+		if err != nil || resp.StatusCode != http.StatusOK {
+			t.Fatalf("%s: %v, %v; want 200", name, resp, err)
+		}
+
+		mu.Lock()
+		got := referers["/end"]
+		mu.Unlock()
+
+		if got != "" {
+			t.Errorf("%s: the redirect hop sent Referer %q, want none", name, got)
+		}
+	}
+}
+
+// getAsLANHost is get with the request's own host named as the LAN host, the
+// way a relay session names its provider.
+func getAsLANHost(t *testing.T, client *http.Client, rawURL string) (*http.Response, error) {
+	t.Helper()
+
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, rawURL, nil)
+	if err != nil {
+		t.Fatalf("NewRequest: %v", err)
+	}
+
+	req = req.WithContext(WithLANHost(req.Context(), req.URL.Hostname()))
+
+	resp, err := client.Do(req)
+	if err == nil {
+		t.Cleanup(func() { _ = resp.Body.Close() })
+	}
+
+	return resp, err
+}
+
+func TestRelayAllowLANWithoutALANHostRefusesAPrivateAddress(t *testing.T) {
+	fake := newFakeNet(t, okUpstream(t), map[string]string{
+		"panel.example.test": "192.168.1.1",
+	})
+
+	_, err := get(t, fake.policy(true).Client(), "http://panel.example.test:8080/player_api.php")
+	if !errors.Is(err, ErrBlockedAddress) {
+		t.Fatalf("err = %v, want ErrBlockedAddress", err)
+	}
+
+	if dials := fake.dials(); len(dials) != 0 {
+		t.Fatalf("dialed %v for a private address with no LAN host", dials)
+	}
+}
+
+func TestRelayAllowLANWithTheLANHostLetsThatHostThrough(t *testing.T) {
+	for name, c := range map[string]struct {
+		host    string
+		ip      string
+		url     string
+		lanHost string
+		dialed  string
+	}{
+		"name":            {host: "panel.example.test", ip: "192.168.1.1", url: "http://panel.example.test:8080/x", lanHost: "panel.example.test", dialed: "192.168.1.1:8080"},
+		"name any case":   {host: "panel.example.test", ip: "192.168.1.1", url: "http://panel.example.test:8080/x", lanHost: "PANEL.Example.Test", dialed: "192.168.1.1:8080"},
+		"fec0 site-local": {host: "panel.example.test", ip: "fec0::1", url: "http://panel.example.test:8080/x", lanHost: "panel.example.test", dialed: "[fec0::1]:8080"},
+		"ipv4 literal":    {url: "http://192.168.1.1:8080/x", lanHost: "192.168.1.1", dialed: "192.168.1.1:8080"},
+		"ipv6 literal":    {url: "http://[fd12::1]:8080/x", lanHost: "fd12::1", dialed: "[fd12::1]:8080"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fake := newFakeNet(t, okUpstream(t), map[string]string{
+				c.host: c.ip,
+			})
+
+			req, err := http.NewRequestWithContext(WithLANHost(t.Context(), c.lanHost), http.MethodGet, c.url, nil)
+			if err != nil {
+				t.Fatalf("NewRequest: %v", err)
+			}
+
+			resp, err := fake.policy(true).Client().Do(req)
+			if err != nil {
+				t.Fatalf("GET: %v", err)
+			}
+
+			_ = resp.Body.Close()
+
+			if dials := fake.dials(); len(dials) != 1 || dials[0] != c.dialed {
+				t.Fatalf("dialed %v, want [%s]", dials, c.dialed)
+			}
+		})
+	}
+}
+
+func TestRelayAllowLANDoesNotOpenAnotherHostThatResolvesPrivate(t *testing.T) {
+	var upstream *httptest.Server
+
+	upstream = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/to-other" {
+			http.Redirect(w, r, "http://other.example.test/secret", http.StatusFound)
+
+			return
+		}
+
+		_, _ = io.WriteString(w, "ok")
+	}))
+	t.Cleanup(upstream.Close)
+
+	fake := newFakeNet(t, upstream, map[string]string{
+		"panel.example.test": "192.168.1.1",
+		"other.example.test": "10.0.0.5",
+	})
+
+	for name, url := range map[string]string{
+		"direct":   "http://other.example.test/secret",
+		"redirect": "http://panel.example.test/to-other",
+	} {
+		req, err := http.NewRequestWithContext(WithLANHost(t.Context(), "panel.example.test"), http.MethodGet, url, nil)
+		if err != nil {
+			t.Fatalf("NewRequest: %v", err)
+		}
+
+		resp, err := fake.policy(true).Client().Do(req)
+		if err == nil {
+			_ = resp.Body.Close()
+		}
+
+		if !errors.Is(err, ErrBlockedAddress) {
+			t.Fatalf("%s: err = %v, want ErrBlockedAddress", name, err)
+		}
+	}
+
+	for _, dial := range fake.dials() {
+		if strings.HasPrefix(dial, "10.0.0.5:") {
+			t.Fatalf("dialed %v, want the LAN host alone", fake.dials())
+		}
+	}
+}
+
+func TestTheSharedClientDialsForEveryFetch(t *testing.T) {
+	var opened atomic.Int32
+
+	upstream := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "ok")
+	}))
+	upstream.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			opened.Add(1)
+		}
+	}
+	upstream.Start()
+	t.Cleanup(upstream.Close)
+
+	for _, tc := range []struct {
+		name   string
+		client *http.Client
+		want   int32
+	}{
+		{"Client", Policy{AllowLAN: true}.Client(), 1},
+		{"SharedClient", Policy{AllowLAN: true}.SharedClient(), 2},
+	} {
+		opened.Store(0)
+
+		for range 2 {
+			resp, err := getAsLANHost(t, tc.client, upstream.URL)
+			if err != nil {
+				t.Fatalf("%s: %v", tc.name, err)
+			}
+
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+		}
+
+		if got := opened.Load(); got != tc.want {
+			t.Fatalf("%s opened %d connections for two fetches, want %d", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestTheRealDialerAppliesTheLANVerdictAtConnectTime(t *testing.T) {
+	upstream := okUpstream(t)
+
+	if _, err := get(t, Policy{AllowLAN: true}.Client(), upstream.URL); !errors.Is(err, ErrBlockedAddress) {
+		t.Fatalf("loopback literal, no LAN host: err = %v, want ErrBlockedAddress", err)
+	}
+
+	resp, err := getAsLANHost(t, Policy{AllowLAN: true}.Client(), upstream.URL)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("loopback literal as the LAN host: %v, %v; want 200", resp, err)
+	}
+
+	if _, err := getAsLANHost(t, Policy{}.Client(), upstream.URL); !errors.Is(err, ErrBlockedAddress) {
+		t.Fatalf("loopback literal as the LAN host, no relay-allow-lan: err = %v, want ErrBlockedAddress", err)
 	}
 }

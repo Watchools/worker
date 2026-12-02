@@ -518,6 +518,22 @@ func (m *Manager) release() {
 	m.used--
 }
 
+// TakeSlot takes one video slot for an encode that is not a session, such as a
+// live relay channel. The slot counts against the same cap as file transcodes,
+// so ok is false when none is free or the Manager is closed. A caller that got
+// a slot must call release when its encode ends; release gives the slot back
+// once however many times it is called, and stays safe after Close, which
+// leaves the count to the holders.
+func (m *Manager) TakeSlot() (release func(), ok bool) {
+	if !m.acquire() {
+		return nil, false
+	}
+
+	var once sync.Once
+
+	return func() { once.Do(m.release) }, true
+}
+
 func (m *Manager) forget(id string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()

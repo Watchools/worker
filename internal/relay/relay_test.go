@@ -417,7 +417,18 @@ func TestABadGrantIsA401(t *testing.T) {
 	replayed := h.post(map[string]any{"grant": raw, "credential": xtream()})
 	assertError(t, replayed, http.StatusUnauthorized, "replayed")
 
-	tampered := h.post(map[string]any{"grant": raw[:len(raw)-2] + "AA", "credential": xtream()})
+	// Change one signature character well inside the segment: the last ones
+	// carry the zero top bits of the Ed25519 scalar, so overwriting them can
+	// leave the signature as it was.
+	at := len(raw) - 20
+	swap := byte('A')
+
+	if raw[at] == swap {
+		swap = 'B'
+	}
+
+	tamperedGrant := raw[:at] + string(swap) + raw[at+1:]
+	tampered := h.post(map[string]any{"grant": tamperedGrant, "credential": xtream()})
 	assertError(t, tampered, http.StatusUnauthorized, "bad_signature")
 }
 
@@ -449,6 +460,24 @@ func TestACredentialForAnotherHostIsRefused(t *testing.T) {
 	if len(h.seen()) != 0 {
 		t.Fatalf("opening sessions fetched upstream: %v", h.seen())
 	}
+}
+
+func TestAGrantAnsweredWrongHostIsNotSpent(t *testing.T) {
+	h := newHarness(t)
+	raw := h.sign(h.claims())
+
+	other := xtream()
+	other["base_url"] = "http://other.example.test:8080"
+
+	resp := h.post(map[string]any{"grant": raw, "credential": other})
+	assertError(t, resp, http.StatusForbidden, "wrong_host")
+
+	// The same grant still opens a session for the host it names, once.
+	resp = h.post(map[string]any{"grant": raw, "credential": xtream()})
+	assertStatus(t, resp, http.StatusCreated)
+
+	resp = h.post(map[string]any{"grant": raw, "credential": xtream()})
+	assertError(t, resp, http.StatusUnauthorized, "replayed")
 }
 
 func TestTheHostCompareIsCanonical(t *testing.T) {
@@ -675,6 +704,31 @@ func TestAGuideOnAPrivateHostIsBlocked(t *testing.T) {
 	}
 }
 
+func TestAllowLANOpensTheProvidersHostForEveryRouteAndNoOther(t *testing.T) {
+	h := newHarness(t)
+	h.net.hosts["panel.example.test"] = "10.0.0.7"
+	h.relay.client = h.net.policy(true).Client()
+	h.relay.bound = h.net.policy(true).BoundClient()
+
+	// The provider's own host on the home network is fetched, whichever
+	// route asks.
+	own := h.open(m3u("http://panel.example.test:8080/guide.xml"))
+
+	assertStatus(t, h.do(http.MethodGet, own+"/playlist"), http.StatusOK)
+	assertStatus(t, h.do(http.MethodGet, own+"/guide"), http.StatusOK)
+	assertStatus(t, h.do(http.MethodGet, api(h.open(xtream()), "player_api.php")), http.StatusOK)
+
+	// A guide on another host that resolves to a private address is not.
+	dialed := len(h.net.dials())
+	foreign := h.open(m3u("http://private.example.test/guide.xml"))
+
+	assertError(t, h.do(http.MethodGet, foreign+"/guide"), http.StatusForbidden, "blocked_address")
+
+	if got := h.net.dials(); len(got) != dialed {
+		t.Fatalf("dialed %v for a guide on another private host", got[dialed:])
+	}
+}
+
 func TestTheAPIAndPlaylistRoutesStayOnTheBoundHost(t *testing.T) {
 	h := newHarness(t)
 	xtreamURL := h.open(xtream())
@@ -780,9 +834,9 @@ func TestAnUpstreamWithinTheCapStreamsThrough(t *testing.T) {
 	}
 }
 
-func TestASlowUpstreamHitsTheDeadline(t *testing.T) {
+func TestAnUpstreamThatNeverSendsHeadersAnswersATimeout(t *testing.T) {
 	h := newHarness(t)
-	h.relay.timeout = 50 * time.Millisecond
+	h.relay.headerTimeout = 50 * time.Millisecond
 	relayURL := h.open(xtream())
 
 	h.respond = func(w http.ResponseWriter, r *http.Request) {
@@ -794,6 +848,85 @@ func TestASlowUpstreamHitsTheDeadline(t *testing.T) {
 
 	assertError(t, h.do(http.MethodGet, api(relayURL, "player_api.php")), http.StatusGatewayTimeout,
 		"upstream_timeout")
+}
+
+// streamInChunks answers with count chunks, pause apart, each flushed.
+func streamInChunks(count int, pause time.Duration) func(w http.ResponseWriter, r *http.Request) {
+	return func(w http.ResponseWriter, r *http.Request) {
+		for i := range count {
+			if i > 0 {
+				select {
+				case <-r.Context().Done():
+					return
+				case <-time.After(pause):
+				}
+			}
+
+			_, _ = w.Write(bytes.Repeat([]byte("z"), 128))
+			w.(http.Flusher).Flush()
+		}
+	}
+}
+
+func TestABodyThatKeepsMovingOutlastsTheIdleTimeout(t *testing.T) {
+	h := newHarness(t)
+	h.relay.idleTimeout = 300 * time.Millisecond
+	relayURL := h.open(xtream())
+
+	// Six chunks 100 ms apart run for over 500 ms, longer than the idle
+	// timeout, and never pause for it.
+	h.respond = streamInChunks(6, 100*time.Millisecond)
+
+	resp := h.do(http.MethodGet, api(relayURL, "player_api.php"))
+	assertStatus(t, resp, http.StatusOK)
+
+	if body := readAll(t, resp); len(body) != 6*128 {
+		t.Fatalf("read %d bytes, want all %d", len(body), 6*128)
+	}
+}
+
+func TestABodyThatStallsLongerThanTheIdleTimeoutIsCut(t *testing.T) {
+	h := newHarness(t)
+	h.relay.idleTimeout = 100 * time.Millisecond
+	relayURL := h.open(xtream())
+
+	h.respond = func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(bytes.Repeat([]byte("z"), 128))
+		w.(http.Flusher).Flush()
+
+		select {
+		case <-r.Context().Done():
+		case <-time.After(5 * time.Second):
+		}
+	}
+
+	// The cut may land before the first byte reaches the client (no answer at
+	// all) or after it (a short body with an error); a clean answer is the
+	// one outcome that must not happen.
+	resp, err := http.Get(api(relayURL, "player_api.php"))
+	if err == nil {
+		t.Cleanup(func() { _ = resp.Body.Close() })
+
+		if _, err = io.ReadAll(resp.Body); err == nil {
+			t.Fatal("a stalled body ended cleanly, want a cut answer")
+		}
+	}
+}
+
+func TestAWholeBodyIsNotCappedByTheHeaderTimeout(t *testing.T) {
+	h := newHarness(t)
+	h.relay.headerTimeout = 100 * time.Millisecond
+	relayURL := h.open(xtream())
+
+	// Headers arrive at once; the body runs past the header timeout.
+	h.respond = streamInChunks(4, 80*time.Millisecond)
+
+	resp := h.do(http.MethodGet, api(relayURL, "player_api.php"))
+	assertStatus(t, resp, http.StatusOK)
+
+	if body := readAll(t, resp); len(body) != 4*128 {
+		t.Fatalf("read %d bytes, want all %d", len(body), 4*128)
+	}
 }
 
 func TestDeleteEndsTheSessionAndItsLiveStream(t *testing.T) {
