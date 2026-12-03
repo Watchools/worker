@@ -351,6 +351,16 @@ func reply(w http.ResponseWriter, status int, body string) {
 	_, _ = io.WriteString(w, body)
 }
 
+// polled copies the polls and their Authorization headers under the lock: a
+// poll the runner abandoned at cancel can still be in the handler after Run
+// returns, appending to both.
+func (f *fakeCloud) polled() ([]map[string]any, []string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	return append([]map[string]any(nil), f.polls...), append([]string(nil), f.pollAuth...)
+}
+
 // waitFor blocks until done reports true after a request, or fails the test.
 func (f *fakeCloud) waitFor(done func(*fakeCloud) bool) {
 	f.t.Helper()
@@ -681,14 +691,15 @@ func TestRunPairsAppliesCommandsAndServes(t *testing.T) {
 	}
 
 	// 7. The poll reported the advertised endpoint and the probed capability.
-	poll := h.cloud.polls[0]
+	polls, auths := h.cloud.polled()
+	poll := polls[0]
 	endpoints, _ := poll["endpoints"].([]any)
 	capabilityBody, _ := poll["capability"].(map[string]any)
 	wantURL := fmt.Sprintf("http://127.0.0.1:%d", h.port)
 
 	if len(endpoints) != 1 || fmt.Sprint(endpoints[0]) != fmt.Sprintf("map[transport:lan url:%s]", wantURL) ||
-		capabilityBody["os"] != "testos" || h.cloud.pollAuth[0] != "Bearer worker-token-secret-1" {
-		t.Fatalf("poll = %v auth %q", poll, h.cloud.pollAuth[0])
+		capabilityBody["os"] != "testos" || auths[0] != "Bearer worker-token-secret-1" {
+		t.Fatalf("poll = %v auth %q", poll, auths[0])
 	}
 
 	// 8. State holds the last token, the polled keys, the clock offset and the valid folder only.
@@ -1295,7 +1306,8 @@ func TestACloudTunnelIsReportedOnlyOnceCloudflaredIsReady(t *testing.T) {
 		t.Fatalf("Run: %v", err)
 	}
 
-	last := h.cloud.polls[len(h.cloud.polls)-1]
+	polls, _ := h.cloud.polled()
+	last := polls[len(polls)-1]
 	endpoints, _ := last["endpoints"].([]any)
 	first, _ := endpoints[0].(map[string]any)
 
@@ -1345,7 +1357,9 @@ func TestAnOwnerTunnelTokenRunsCloudflaredForTheConfiguredHost(t *testing.T) {
 		t.Fatalf("Run: %v", err)
 	}
 
-	if got := remoteURL(h.cloud.polls[len(h.cloud.polls)-1]); got != "https://media.example.com" {
+	polls, _ := h.cloud.polled()
+
+	if got := remoteURL(polls[len(polls)-1]); got != "https://media.example.com" {
 		t.Fatalf("remote = %q, want https://media.example.com", got)
 	}
 
@@ -1369,7 +1383,9 @@ func TestABareRemoteURLIsReportedWithoutCloudflared(t *testing.T) {
 		t.Fatalf("Run: %v", err)
 	}
 
-	if got := remoteURL(h.cloud.polls[0]); got != "https://media.example.com:8443" {
+	polls, _ := h.cloud.polled()
+
+	if got := remoteURL(polls[0]); got != "https://media.example.com:8443" {
 		t.Fatalf("first poll remote = %q, want https://media.example.com:8443", got)
 	}
 
@@ -1575,8 +1591,8 @@ func TestTheRescanTimerUploadsWithoutAScanCommand(t *testing.T) {
 		t.Fatalf("Run: %v", err)
 	}
 
-	// The fake's handler goroutines write under its lock, and a reply reaching
-	// the runner over TCP gives the race detector no happens-before edge.
+	// A request the runner abandoned at cancel can still be in the fake's
+	// handler after Run returns, writing these under the lock.
 	h.cloud.mu.Lock()
 	defer h.cloud.mu.Unlock()
 
