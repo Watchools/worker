@@ -1575,6 +1575,11 @@ func TestTheRescanTimerUploadsWithoutAScanCommand(t *testing.T) {
 		t.Fatalf("Run: %v", err)
 	}
 
+	// The fake's handler goroutines write under its lock, and a reply reaching
+	// the runner over TCP gives the race detector no happens-before edge.
+	h.cloud.mu.Lock()
+	defer h.cloud.mu.Unlock()
+
 	if len(h.cloud.acks) != 1 || h.cloud.acks[0].id != "c-folders" {
 		t.Fatalf("acks = %+v, want set_folders only: the later uploads came from the timer", h.cloud.acks)
 	}
