@@ -124,7 +124,8 @@ func (c *fakeClock) recorded() []time.Duration {
 }
 
 // hlsUpstream serves /live.m3u8 from a script of playlists, one per request
-// and the last one from then on, and /seg/<n>.ts as tsSegment(n).
+// and the last one from then on, an empty one answered 503, and /seg/<n>.ts as
+// tsSegment(n).
 type hlsUpstream struct {
 	server *httptest.Server
 
@@ -157,6 +158,12 @@ func (u *hlsUpstream) serve(w http.ResponseWriter, r *http.Request) {
 		body := u.playlists[min(u.served, len(u.playlists)-1)]
 		u.served++
 		u.mu.Unlock()
+
+		if body == "" {
+			http.Error(w, "unavailable", http.StatusServiceUnavailable)
+
+			return
+		}
 
 		_, _ = io.WriteString(w, body)
 	case strings.HasPrefix(r.URL.Path, "/seg/"):
@@ -483,6 +490,12 @@ func TestParsePlaylistRefusesMalformedPlaylists(t *testing.T) {
 		{name: "file segment", body: "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4,\nfile:///etc/secret\n"},
 		{name: "data variant", body: "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\ndata:,secret\n"},
 		{name: "no target duration", body: "#EXTM3U\n#EXTINF:4,\nseg.ts\n"},
+		{name: "a target duration over a minute", body: "#EXTM3U\n#EXT-X-TARGETDURATION:61\n#EXTINF:4,\nseg.ts\n"},
+		{
+			name: "a media sequence that overflows",
+			body: "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:9223372036854775807\n" +
+				"#EXTINF:4,\nseg.ts\n#EXTINF:4,\nseg2.ts\n",
+		},
 		{name: "a master without variants", body: "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\n"},
 		{name: "master and media mixed", body: "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nv.m3u8\n#EXTINF:4,\nseg.ts\n"},
 	}
@@ -602,6 +615,7 @@ func TestAStreamThatFellBehindContinuesFromTheWindowStart(t *testing.T) {
 func TestAStreamWhoseNumberingRestartsContinuesFromTheNewLiveEdge(t *testing.T) {
 	u := newHLSUpstream(t,
 		mediaPlaylist(4, 100, 102, false),
+		mediaPlaylist(4, 0, 5, false),
 		mediaPlaylist(4, 0, 5, true),
 	)
 
@@ -633,7 +647,7 @@ func TestAnEndedPlaylistDrainsThenEndsWithEOF(t *testing.T) {
 		t.Fatalf("ReadAll: %v", err)
 	}
 
-	if got, want := segmentsIn(t, data), []int{3, 4, 5}; !slices.Equal(got, want) {
+	if got, want := segmentsIn(t, data), []int{0, 1, 2, 3, 4, 5}; !slices.Equal(got, want) {
 		t.Fatalf("segments read = %v, want %v", got, want)
 	}
 
@@ -674,16 +688,9 @@ func TestReloadsWaitFromTheStartOfThePreviousLoad(t *testing.T) {
 }
 
 func TestASegmentErrorEndsTheStreamWithItsStatus(t *testing.T) {
+	// A 404 or 410 is an expired segment and skipped; any other 4xx ends.
 	u := newHLSUpstream(t, mediaPlaylist(4, 0, 2, false))
-	u.segment = func(w http.ResponseWriter, r *http.Request, seq int) {
-		if seq == 1 {
-			http.NotFound(w, r)
-
-			return
-		}
-
-		_, _ = w.Write(tsSegment(seq))
-	}
+	u.segment = failSegment(1, http.StatusForbidden, 100)
 
 	s, err := openStream(t, u.server.Client(), "", u.url())
 	if err != nil {
@@ -697,8 +704,8 @@ func TestASegmentErrorEndsTheStreamWithItsStatus(t *testing.T) {
 	_, err = s.Read(make([]byte, 8))
 
 	var status *hlsStatusError
-	if !errors.As(err, &status) || status.status != http.StatusNotFound {
-		t.Fatalf("Read = %v, want a 404 status error", err)
+	if !errors.As(err, &status) || status.status != http.StatusForbidden {
+		t.Fatalf("Read = %v, want a 403 status error", err)
 	}
 
 	if text := err.Error(); strings.Contains(text, "seg") || strings.Contains(text, "127.0.0.1") {
@@ -944,5 +951,292 @@ func TestCancellingTheContextEndsAStreamWaitingToReload(t *testing.T) {
 
 	if err := awaitError(t, done); !errors.Is(err, context.Canceled) {
 		t.Fatalf("blocked Read = %v, want %v", err, context.Canceled)
+	}
+}
+
+// readAllBounded reads r to its end, closing s and failing the test when that
+// takes over two seconds, as a stream that never ends would.
+func readAllBounded(t *testing.T, r io.Reader, s *hlsStream) ([]byte, error) {
+	t.Helper()
+
+	type result struct {
+		data []byte
+		err  error
+	}
+
+	done := make(chan result, 1)
+
+	go func() {
+		data, err := io.ReadAll(r)
+		done <- result{data: data, err: err}
+	}()
+
+	select {
+	case got := <-done:
+		return got.data, got.err
+	case <-time.After(2 * time.Second):
+		_ = s.Close()
+		t.Fatal("the stream never ended")
+
+		return nil, nil
+	}
+}
+
+// failSegment answers segment seq with status for its first times requests,
+// and every other segment as tsSegment.
+func failSegment(seq int, status int, times int) func(w http.ResponseWriter, r *http.Request, n int) {
+	var (
+		mu     sync.Mutex
+		failed int
+	)
+
+	return func(w http.ResponseWriter, _ *http.Request, n int) {
+		mu.Lock()
+		fail := n == seq && failed < times
+		if fail {
+			failed++
+		}
+		mu.Unlock()
+
+		if fail {
+			http.Error(w, "refused", status)
+
+			return
+		}
+
+		_, _ = w.Write(tsSegment(n))
+	}
+}
+
+func TestATransientSegmentFailureIsRetriedWithBackoff(t *testing.T) {
+	clock := newFakeClock()
+	u := newHLSUpstream(t, mediaPlaylist(4, 0, 2, false), mediaPlaylist(4, 0, 2, true))
+	u.segment = failSegment(1, http.StatusServiceUnavailable, 2)
+
+	s, err := openTestStream(t, t.Context(), u.server.Client(), u.url(), clock)
+	if err != nil {
+		t.Fatalf("start: %v", err)
+	}
+
+	data, err := readAllBounded(t, s, s)
+	if err != nil {
+		t.Fatalf("ReadAll: %v", err)
+	}
+
+	if got, want := segmentsIn(t, data), []int{0, 1, 2}; !slices.Equal(got, want) {
+		t.Fatalf("segments read = %v, want %v", got, want)
+	}
+
+	if got, want := u.segmentRequests(), []int{0, 1, 1, 1, 2}; !slices.Equal(got, want) {
+		t.Fatalf("segments fetched = %v, want %v", got, want)
+	}
+
+	if got := clock.recorded(); len(got) < 2 || got[0] != time.Second || got[1] != 2*time.Second {
+		t.Fatalf("waits = %v, want 1s then 2s first", got)
+	}
+}
+
+func TestATransientReloadFailureIsRetried(t *testing.T) {
+	clock := newFakeClock()
+	u := newHLSUpstream(t, mediaPlaylist(4, 0, 0, false), "", mediaPlaylist(4, 0, 1, true))
+
+	s, err := openTestStream(t, t.Context(), u.server.Client(), u.url(), clock)
+	if err != nil {
+		t.Fatalf("start: %v", err)
+	}
+
+	data, err := readAllBounded(t, s, s)
+	if err != nil {
+		t.Fatalf("ReadAll: %v", err)
+	}
+
+	if got, want := segmentsIn(t, data), []int{0, 1}; !slices.Equal(got, want) {
+		t.Fatalf("segments read = %v, want %v", got, want)
+	}
+
+	if got, want := clock.recorded(), []time.Duration{4 * time.Second, time.Second}; !slices.Equal(got, want) {
+		t.Fatalf("waits = %v, want %v", got, want)
+	}
+}
+
+func TestRetriesEndTheStreamOnceExhausted(t *testing.T) {
+	clock := newFakeClock()
+	u := newHLSUpstream(t, mediaPlaylist(4, 0, 2, false))
+	u.segment = failSegment(1, http.StatusBadGateway, 100)
+
+	s, err := openTestStream(t, t.Context(), u.server.Client(), u.url(), clock)
+	if err != nil {
+		t.Fatalf("start: %v", err)
+	}
+
+	_, err = readAllBounded(t, s, s)
+
+	var status *hlsStatusError
+	if !errors.As(err, &status) || status.status != http.StatusBadGateway {
+		t.Fatalf("ReadAll = %v, want a 502 status error", err)
+	}
+
+	want := []time.Duration{time.Second, 2 * time.Second, 4 * time.Second}
+	if got := clock.recorded(); !slices.Equal(got, want) {
+		t.Fatalf("waits = %v, want %v", got, want)
+	}
+}
+
+func TestAnExpiredSegmentIsSkipped(t *testing.T) {
+	for _, code := range []int{http.StatusNotFound, http.StatusGone} {
+		t.Run(strconv.Itoa(code), func(t *testing.T) {
+			u := newHLSUpstream(t, mediaPlaylist(4, 0, 2, false), mediaPlaylist(4, 0, 3, true))
+			u.segment = failSegment(1, code, 100)
+
+			s, err := openTestStream(t, t.Context(), u.server.Client(), u.url(), newFakeClock())
+			if err != nil {
+				t.Fatalf("start: %v", err)
+			}
+
+			data, err := readAllBounded(t, s, s)
+			if err != nil {
+				t.Fatalf("ReadAll: %v", err)
+			}
+
+			if got, want := segmentsIn(t, data), []int{0, 2, 3}; !slices.Equal(got, want) {
+				t.Fatalf("segments read = %v, want %v", got, want)
+			}
+
+			if got, want := u.segmentRequests(), []int{0, 1, 2, 3}; !slices.Equal(got, want) {
+				t.Fatalf("segments fetched = %v, want %v", got, want)
+			}
+		})
+	}
+}
+
+func TestAPolicyRefusalEndsTheStreamAtOnce(t *testing.T) {
+	clock := newFakeClock()
+	u := newHLSUpstream(t, "#EXTM3U\n#EXT-X-TARGETDURATION:4\n"+
+		"#EXTINF:4,\nseg/0.ts\n"+
+		"#EXTINF:4,\nhttp://private.example.test/seg/1.ts\n")
+
+	client := newFakeNet(t, u.server, map[string]string{
+		"provider.example.test": publicIP,
+		"private.example.test":  "10.0.0.7",
+	}).policy(false).Client()
+
+	s, err := openTestStream(t, t.Context(), client, "http://provider.example.test/live.m3u8", clock)
+	if err != nil {
+		t.Fatalf("start: %v", err)
+	}
+
+	if _, err := readAllBounded(t, s, s); !errors.Is(err, ErrBlockedAddress) {
+		t.Fatalf("ReadAll = %v, want %v", err, ErrBlockedAddress)
+	}
+
+	if got := clock.recorded(); len(got) != 0 {
+		t.Fatalf("waits = %v, want none for a refusal", got)
+	}
+}
+
+func TestAStaleReloadQueuesNothing(t *testing.T) {
+	u := newHLSUpstream(t, mediaPlaylist(4, 0, 5, false), mediaPlaylist(4, 0, 4, true))
+
+	s, err := openTestStream(t, t.Context(), u.server.Client(), u.url(), newFakeClock())
+	if err != nil {
+		t.Fatalf("start: %v", err)
+	}
+
+	data, err := readAllBounded(t, s, s)
+	if err != nil {
+		t.Fatalf("ReadAll: %v", err)
+	}
+
+	if got, want := segmentsIn(t, data), []int{3, 4, 5}; !slices.Equal(got, want) {
+		t.Fatalf("segments read = %v, want %v", got, want)
+	}
+
+	if got, want := u.segmentRequests(), []int{3, 4, 5}; !slices.Equal(got, want) {
+		t.Fatalf("segments fetched = %v, want %v", got, want)
+	}
+}
+
+func TestAReloadQueuesTheNewest32Segments(t *testing.T) {
+	u := newHLSUpstream(t, mediaPlaylist(4, 0, 2, false), mediaPlaylist(4, 0, 100, true))
+
+	s, err := openTestStream(t, t.Context(), u.server.Client(), u.url(), newFakeClock())
+	if err != nil {
+		t.Fatalf("start: %v", err)
+	}
+
+	data, err := readAllBounded(t, s, s)
+	if err != nil {
+		t.Fatalf("ReadAll: %v", err)
+	}
+
+	want := []int{0, 1, 2}
+	for seq := 69; seq <= 100; seq++ {
+		want = append(want, seq)
+	}
+
+	if got := segmentsIn(t, data); !slices.Equal(got, want) {
+		t.Fatalf("segments read = %v, want %v", got, want)
+	}
+}
+
+// slidingPlaylist is a window of three segments from seg/<first>.ts that
+// states no media sequence, so every reload numbers them 0 to 2.
+func slidingPlaylist(first int) string {
+	var b strings.Builder
+
+	b.WriteString("#EXTM3U\n#EXT-X-TARGETDURATION:4\n")
+
+	for seq := first; seq < first+3; seq++ {
+		fmt.Fprintf(&b, "#EXTINF:4,\nseg/%d.ts\n", seq)
+	}
+
+	return b.String()
+}
+
+func TestAPlaylistThatStopsGrowingEndsTheStream(t *testing.T) {
+	clock := newFakeClock()
+	began := clock.now()
+	u := newHLSUpstream(t, slidingPlaylist(10), slidingPlaylist(11), slidingPlaylist(12))
+
+	s, err := openTestStream(t, t.Context(), u.server.Client(), u.url(), clock)
+	if err != nil {
+		t.Fatalf("start: %v", err)
+	}
+
+	data, err := readAllBounded(t, s, s)
+	if !errors.Is(err, errHLSStalled) {
+		t.Fatalf("ReadAll = %v, want %v", err, errHLSStalled)
+	}
+
+	if got, want := segmentsIn(t, data), []int{10, 11, 12}; !slices.Equal(got, want) {
+		t.Fatalf("segments read = %v, want %v", got, want)
+	}
+
+	if elapsed := clock.now().Sub(began); elapsed < time.Minute || elapsed > 62*time.Second {
+		t.Fatalf("ended after %v, want a minute without growth", elapsed)
+	}
+}
+
+func TestTheFetchedReaderNeverWaitsForAReload(t *testing.T) {
+	clock := newFakeClock()
+	clock.stalled = true
+	u := newHLSUpstream(t, mediaPlaylist(4, 0, 5, false))
+
+	s, err := openTestStream(t, t.Context(), u.server.Client(), u.url(), clock)
+	if err != nil {
+		t.Fatalf("start: %v", err)
+	}
+
+	data, err := readAllBounded(t, s.fetched(), s)
+	if err != nil {
+		t.Fatalf("ReadAll: %v", err)
+	}
+
+	if got, want := segmentsIn(t, data), []int{3, 4, 5}; !slices.Equal(got, want) {
+		t.Fatalf("segments read = %v, want %v", got, want)
+	}
+
+	if got := clock.recorded(); len(got) != 0 {
+		t.Fatalf("waits = %v, want none", got)
 	}
 }

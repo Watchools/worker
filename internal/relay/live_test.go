@@ -864,6 +864,11 @@ func TestAnUpstreamErrorNamesTheStatusOnly(t *testing.T) {
 		t.Fatalf("body = %q, want provider_busy alone", body)
 	}
 
+	// A busy panel is asked once: the .m3u8 would take the same connection.
+	if seen := lh.seen(); len(seen) != 1 || !strings.HasSuffix(seen[0].path, "/"+streamID+".ts") {
+		t.Fatalf("upstream saw %+v, want the .ts alone", seen)
+	}
+
 	lh.respond = func(w http.ResponseWriter, _ *http.Request) {
 		http.Error(w, "no such stream for "+username, http.StatusNotFound)
 	}
@@ -1094,12 +1099,76 @@ func TestAnXtreamChannelWithoutATSStreamStartsThroughItsPlaylist(t *testing.T) {
 	lh.assertClean(relayURL)
 }
 
+func TestAnHLSHeadIsReadFromTheFetchedSegmentsOnly(t *testing.T) {
+	lh := newLiveHarness(t, func(lh *liveHarness) {
+		lh.handle.headBytes = 64 << 10
+		// Waiting for a reload would outlast this; the head must not.
+		lh.handle.openTimeout = time.Second
+	})
+	relayURL := lh.open(m3u(""))
+
+	lh.respond = serveHLS(playlistType, map[string]string{
+		"/ch/9.m3u8": mediaPlaylist(10, 0, 5, false),
+	}, nil)
+
+	run := lh.startEntry(relayURL, "http://epg.example.test/ch/9.m3u8")
+	want := hlsLiveSegments(3, 5)
+
+	if heads := lh.probed(); len(heads) != 1 || !bytes.Equal(heads[0], want) {
+		t.Fatal("the probe head is not the three fetched segments")
+	}
+
+	if got := run.readBytes(t, len(want)); !bytes.Equal(got[:len(want)], want) {
+		t.Fatal("ffmpeg's stdin does not start with the fetched segments")
+	}
+}
+
+func TestAChannelForgetsTheConnectionsThatClosed(t *testing.T) {
+	ch := &channel{}
+	dial := ch.track(func(context.Context, string, string) (net.Conn, error) {
+		client, server := net.Pipe()
+		_ = server.Close()
+
+		return client, nil
+	})
+
+	for range 100 {
+		conn, err := dial(t.Context(), "tcp", "upstream.example.test:80")
+		if err != nil {
+			t.Fatalf("dial: %v", err)
+		}
+
+		_ = conn.Close()
+	}
+
+	ch.mu.Lock()
+	tracked := len(ch.conns)
+	ch.mu.Unlock()
+
+	if tracked != 0 {
+		t.Fatalf("%d closed connections still tracked, want 0", tracked)
+	}
+
+	open, err := dial(t.Context(), "tcp", "upstream.example.test:80")
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+
+	ch.closeConns()
+
+	if _, err := open.Write([]byte{1}); !errors.Is(err, io.ErrClosedPipe) {
+		t.Fatalf("Write after closeConns = %v, want the connection closed", err)
+	}
+}
+
 func TestAPlaylistIsKnownByItsTypeOrItsFirstLine(t *testing.T) {
 	for _, contentType := range []string{
 		"Application/X-MPEGURL; charset=utf-8",
 		"audio/mpegurl",
 		"text/plain; charset=utf-8",
 		"application/octet-stream",
+		"binary/octet-stream",
+		"application/mpegurl",
 		"",
 	} {
 		t.Run(contentType, func(t *testing.T) {
@@ -1156,6 +1225,28 @@ func TestAnHLSChannelThatCannotStartAnswersWhy(t *testing.T) {
 			segment:  refuse(http.StatusNotFound),
 			status:   http.StatusBadGateway,
 			body:     `{"error":"upstream_status","status":404}`,
+		},
+		{
+			name:     "a forbidden segment while the head is read",
+			playlist: mediaPlaylist(10, 0, 2, false),
+			segment: func(w http.ResponseWriter, r *http.Request, n int) {
+				if n == 1 {
+					refuse(http.StatusForbidden)(w, r, n)
+
+					return
+				}
+
+				_, _ = w.Write(hlsLiveSegment(n))
+			},
+			status: http.StatusBadGateway,
+			body:   `{"error":"upstream_status","status":403}`,
+		},
+		{
+			name: "a segment on a private host",
+			playlist: "#EXTM3U\n#EXT-X-TARGETDURATION:10\n" +
+				"#EXTINF:10,\nhttp://private.example.test/ch/seg/0.ts\n",
+			status: http.StatusForbidden,
+			body:   `{"error":"blocked_address"}`,
 		},
 	}
 

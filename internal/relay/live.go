@@ -17,6 +17,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -85,6 +86,7 @@ var (
 	errClientGone  = errors.New("relay: live request gone")
 	errFinished    = errors.New("relay: live channel finished")
 	errNoVideo     = errors.New("relay: live head has no video")
+	errNotMPEGTS   = errors.New("relay: live head is not MPEG-TS")
 )
 
 // LiveStarter starts ffmpeg with args, stdin feeding it. It owns stdin and
@@ -661,7 +663,10 @@ func (l *Live) fetchChannel(
 	peeked := &peekedBody{Reader: bufio.NewReader(resp.Body), Closer: resp.Body}
 	playlist := playlistAnswer(contentType, peeked.Reader)
 
-	var body io.ReadCloser = peeked
+	var (
+		body     io.ReadCloser = peeked
+		headFrom io.Reader     = peeked
+	)
 
 	switch {
 	case playlist:
@@ -672,7 +677,9 @@ func (l *Live) fetchChannel(
 			return nil, nil, hlsFailure(ch, err)
 		}
 
-		body = stream
+		// The head comes from the segments fetched at the live edge; ffprobe
+		// does with fewer bytes rather than the open waiting for a reload.
+		body, headFrom = stream, stream.fetched()
 	case !streamContentType(contentType):
 		_ = peeked.Close()
 
@@ -683,17 +690,35 @@ func (l *Live) fetchChannel(
 		}
 	}
 
-	// 4. Read and check the head. An answer that is neither a playlist nor
-	// MPEG-TS leaves the next target to try; a playlist's segments do not.
-	head, failure := l.readHead(ch, body)
-	if failure != nil {
+	// 4. Read and check the head.
+	head, err := l.readHead(headFrom)
+	if err != nil {
 		_ = body.Close()
-		failure.fallback = !playlist && failure.code == "unsupported_format"
 
-		return nil, nil, failure
+		return nil, nil, headFailure(ch, err, playlist)
 	}
 
 	return body, head, nil
+}
+
+// headFailure maps a failed head read to its answer. An answer that is
+// neither a playlist nor MPEG-TS leaves the next target to try; a playlist's
+// segments do not, and their failures are named as at the HLS start.
+func headFailure(ch *channel, err error, playlist bool) *liveFailure {
+	switch {
+	case ch.ctx.Err() != nil:
+		return openError(ch, err)
+	case errors.Is(err, errNotMPEGTS):
+		return &liveFailure{
+			status:   http.StatusUnprocessableEntity,
+			code:     "unsupported_format",
+			fallback: !playlist,
+		}
+	case playlist:
+		return hlsFailure(ch, err)
+	}
+
+	return failed(http.StatusBadGateway, "upstream_unreachable")
 }
 
 // peekedBody is an answer's body read through the buffer that peeked at it.
@@ -703,32 +728,25 @@ type peekedBody struct {
 }
 
 // playlistAnswer reports an answer that is an HLS playlist: one typed as one,
-// or an untyped, plain text or generic binary one whose body opens with
-// #EXTM3U, which it peeks at without consuming.
+// or one of any type but MPEG-TS whose body opens with #EXTM3U, which it
+// peeks at without consuming. Providers type playlists loosely, so the body
+// decides; an MPEG-TS stream is never held up by a peek.
 func playlistAnswer(contentType string, body *bufio.Reader) bool {
-	mediaType := ""
-
-	if contentType != "" {
-		parsed, _, err := mime.ParseMediaType(contentType)
-		if err != nil {
-			return false
-		}
-
-		mediaType = parsed
-	}
+	// An unparsable type yields "" and is sniffed like a missing one.
+	mediaType, _, _ := mime.ParseMediaType(contentType)
 
 	switch mediaType {
 	case "application/vnd.apple.mpegurl", "application/x-mpegurl", "audio/mpegurl", "audio/x-mpegurl":
 		return true
-	case "", "text/plain", "application/octet-stream":
-		// A short body peeks short with an error; what arrived still counts.
-		start, _ := body.Peek(playlistSniff)
-		_, ok := playlistText(start)
-
-		return ok
+	case "video/mp2t":
+		return false
 	}
 
-	return false
+	// A short body peeks short with an error; what arrived still counts.
+	start, _ := body.Peek(playlistSniff)
+	_, ok := playlistText(start)
+
+	return ok
 }
 
 // hlsFailure maps a failed HLS start to its answer: what the relay cannot
@@ -754,21 +772,19 @@ func hlsFailure(ch *channel, err error) *liveFailure {
 	return openError(ch, err)
 }
 
-// readHead returns the first headBytes of body, refusing one that is no
-// MPEG-TS.
-func (l *Live) readHead(ch *channel, body io.Reader) ([]byte, *liveFailure) {
+// readHead returns the first headBytes of body, fewer when body ends first,
+// or errNotMPEGTS for a head that is no MPEG-TS.
+func (l *Live) readHead(body io.Reader) ([]byte, error) {
 	head := make([]byte, l.headBytes)
 
 	n, err := io.ReadFull(body, head)
 	head = head[:n]
 
 	switch {
-	case ch.ctx.Err() != nil:
-		return nil, openError(ch, err)
 	case err != nil && !errors.Is(err, io.ErrUnexpectedEOF) && !errors.Is(err, io.EOF):
-		return nil, failed(http.StatusBadGateway, "upstream_unreachable")
+		return nil, err
 	case !tsSynced(head):
-		return nil, failed(http.StatusUnprocessableEntity, "unsupported_format")
+		return nil, errNotMPEGTS
 	}
 
 	return head, nil
@@ -1131,8 +1147,10 @@ func (l *Live) newChannel(sessionID string, n int) *channel {
 	return ch
 }
 
-// track records every connection dial opens for the channel and refuses one
-// once the channel closed its connections.
+// track records every connection dial opens for the channel, until it
+// closes, and refuses one once the channel closed its connections. An HLS
+// channel dials again and again for as long as it runs, so a closed
+// connection leaves the record.
 func (c *channel) track(dial DialFunc) DialFunc {
 	return func(ctx context.Context, network, address string) (net.Conn, error) {
 		conn, err := dial(ctx, network, address)
@@ -1149,23 +1167,42 @@ func (c *channel) track(dial DialFunc) DialFunc {
 			return nil, errFinished
 		}
 
-		c.conns = append(c.conns, conn)
+		tracked := &trackedConn{Conn: conn, channel: c}
+		c.conns = append(c.conns, tracked)
 
-		return conn, nil
+		return tracked, nil
 	}
 }
 
+// closeConns closes every open connection of the channel; the connections
+// leave the record as they close, outside the lock they take.
 func (c *channel) closeConns() {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-
 	c.closed = true
+	conns := slices.Clone(c.conns)
+	c.mu.Unlock()
 
-	for _, conn := range c.conns {
+	for _, conn := range conns {
 		_ = conn.Close()
 	}
+}
 
-	c.conns = nil
+// trackedConn is a channel connection that leaves the channel's record when
+// it closes.
+type trackedConn struct {
+	net.Conn
+	channel *channel
+	once    sync.Once
+}
+
+func (t *trackedConn) Close() error {
+	t.once.Do(func() {
+		t.channel.mu.Lock()
+		t.channel.conns = slices.DeleteFunc(t.channel.conns, func(conn net.Conn) bool { return conn == t })
+		t.channel.mu.Unlock()
+	})
+
+	return t.Conn.Close()
 }
 
 // finish closes the channel's connections, gives back its encode slot and

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"slices"
@@ -32,7 +33,28 @@ const (
 	// hlsMaxHeight is the tallest variant a stream picks while a shorter one
 	// states its resolution.
 	hlsMaxHeight = 1080
+
+	// hlsMaxTarget is the longest target duration a playlist may state, so a
+	// reload or stall wait stays bounded.
+	hlsMaxTarget = 60
+
+	// hlsMaxQueue is how many segments one reload queues at most; a stream
+	// further behind than that skips to the newest.
+	hlsMaxQueue = 32
+
+	// hlsStallTargets and hlsStallFloor bound how long a playlist may go
+	// without a new segment before the stream ends: the larger of the two.
+	hlsStallTargets = 6
+	hlsStallFloor   = time.Minute
 )
+
+// hlsBackoff is the wait before each retry of a transient failure once the
+// stream has started; the failure after the last one ends the stream.
+var hlsBackoff = []time.Duration{
+	time.Second,
+	2 * time.Second,
+	4 * time.Second,
+}
 
 var (
 	errHLSUnsupported   = errors.New("relay: hls feature unsupported")
@@ -40,6 +62,7 @@ var (
 	errPlaylistTooLarge = errors.New("relay: hls playlist too large")
 	errSegmentTooLarge  = errors.New("relay: hls segment too large")
 	errHLSClosed        = errors.New("relay: hls stream closed")
+	errHLSStalled       = errors.New("relay: hls playlist stopped growing")
 )
 
 // hlsStatusError is a non-2xx answer to a playlist or segment fetch.
@@ -175,9 +198,8 @@ func (p *playlistParser) tag(line string) error {
 		p.media = true
 		p.segment = true
 	case "#EXT-X-TARGETDURATION":
-		// A 32-bit count of seconds keeps the Duration from overflowing.
-		seconds, err := strconv.ParseInt(value, 10, 32)
-		if err != nil || seconds <= 0 {
+		seconds, err := strconv.Atoi(value)
+		if err != nil || seconds <= 0 || seconds > hlsMaxTarget {
 			return malformed("bad target duration")
 		}
 
@@ -246,6 +268,8 @@ func (p *playlistParser) finish() (playlist, error) {
 		return p.list, nil
 	case !p.hasTarget:
 		return playlist{}, malformed("no target duration")
+	case p.sequence > math.MaxInt64-int64(len(p.list.segments)):
+		return playlist{}, malformed("media sequence overflows")
 	}
 
 	for i := range p.list.segments {
@@ -342,7 +366,8 @@ func reloadDelay(target time.Duration, grew bool) time.Duration {
 // Only the reading goroutine touches the playback state; Close only cancels
 // ctx, so it is safe while a Read blocks and safe to repeat. Once ctx is done
 // its cause is what every Read returns: io.EOF after an ended playlist,
-// errHLSClosed after Close, or the error that ended the stream.
+// errHLSClosed after Close, errHLSStalled after a playlist stopped growing,
+// or the error that ended the stream.
 type hlsStream struct {
 	ctx       context.Context
 	cancel    context.CancelCauseFunc
@@ -362,7 +387,13 @@ type hlsStream struct {
 	last     int64
 	loadedAt time.Time
 	grew     bool
-	current  []byte
+	// grewAt is the start of the last load that queued a segment.
+	grewAt  time.Time
+	current []byte
+	// started is set once the first segment is in hand: from then on a
+	// transient failure is retried and an expired segment skipped, where
+	// before it answers the open.
+	started bool
 }
 
 // newHLSStream starts a stream on first, an upstream answer whose body is a
@@ -404,6 +435,7 @@ func buildHLSStream(ctx context.Context, client *http.Client, userAgent string) 
 func (s *hlsStream) start(first *http.Response) error {
 	// 1. The caller's answer is the first load; its final URL is the base.
 	s.loadedAt = s.now()
+	s.grewAt = s.loadedAt
 
 	body, err := readCapped(first.Body, first.ContentLength, hlsPlaylistCap, errPlaylistTooLarge)
 	_ = first.Body.Close()
@@ -441,6 +473,7 @@ func (s *hlsStream) start(first *http.Response) error {
 	}
 
 	s.current = data
+	s.started = true
 
 	return nil
 }
@@ -473,6 +506,38 @@ func (s *hlsStream) Read(p []byte) (int, error) {
 	return n, nil
 }
 
+// fetched reads the stream only as far as its queued segments reach, ending
+// with io.EOF where Read would wait for the playlist to grow. The probe head
+// is read through it, so an open never waits a target duration for bytes
+// ffprobe can do without; Read carries on from where it stopped.
+func (s *hlsStream) fetched() io.Reader {
+	return hlsFetched{s: s}
+}
+
+// hlsFetched is the reader fetched returns.
+type hlsFetched struct {
+	s *hlsStream
+}
+
+func (f hlsFetched) Read(p []byte) (int, error) {
+	s := f.s
+
+	if len(s.current) == 0 && s.ctx.Err() == nil {
+		data, err := s.queued()
+		if err != nil {
+			return 0, s.end(err)
+		}
+
+		if data == nil {
+			return 0, io.EOF
+		}
+
+		s.current = data
+	}
+
+	return s.Read(p)
+}
+
 // Close ends the stream; a pending or later Read returns errHLSClosed.
 func (s *hlsStream) Close() error {
 	s.cancel(errHLSClosed)
@@ -492,28 +557,59 @@ func (s *hlsStream) end(err error) error {
 	return err
 }
 
-// next fetches the segment after the last one handed out, reloading the
-// media playlist until one appears; io.EOF once an ended playlist is drained.
+// next fetches the bytes of the segment after the last one handed out,
+// reloading the media playlist until one appears.
 func (s *hlsStream) next() ([]byte, error) {
-	for len(s.queue) == 0 {
-		if s.ended {
-			return nil, io.EOF
+	for {
+		data, err := s.queued()
+		if err != nil || data != nil {
+			return data, err
 		}
 
-		if err := s.wait(); err != nil {
-			return nil, err
-		}
-
-		if err := s.reload(); err != nil {
+		if err := s.fill(); err != nil {
 			return nil, err
 		}
 	}
+}
 
+// queued fetches queued segments until one has bytes, never reloading; nil
+// once the queue ran out.
+func (s *hlsStream) queued() ([]byte, error) {
+	for len(s.queue) > 0 {
+		data, err := s.take()
+		if err != nil || len(data) > 0 {
+			return data, err
+		}
+	}
+
+	return nil, nil
+}
+
+// take fetches the first queued segment. Once the stream has started, one
+// that answers 404 or 410 expired and is skipped as empty.
+func (s *hlsStream) take() ([]byte, error) {
 	segment := s.queue[0]
 	s.queue = s.queue[1:]
 
-	data, _, err := s.fetch(segment.uri, hlsSegmentCap, errSegmentTooLarge)
-	if err != nil {
+	var data []byte
+
+	err := s.persist(func() error {
+		var err error
+
+		data, _, err = s.fetch(segment.uri, hlsSegmentCap, errSegmentTooLarge)
+
+		return err
+	})
+
+	var status *hlsStatusError
+
+	expired := errors.As(err, &status) &&
+		(status.status == http.StatusNotFound || status.status == http.StatusGone)
+
+	switch {
+	case s.started && expired:
+		data = nil
+	case err != nil:
 		return nil, err
 	}
 
@@ -522,16 +618,83 @@ func (s *hlsStream) next() ([]byte, error) {
 	return data, nil
 }
 
-// wait holds until the reload delay, measured from the start of the
-// previous load, has passed.
-func (s *hlsStream) wait() error {
-	delay := reloadDelay(s.target, s.grew) - s.now().Sub(s.loadedAt)
-	if delay <= 0 {
+// fill reloads the media playlist until it queues a segment: io.EOF once an
+// ended playlist is drained, errHLSStalled once a live one went
+// hlsStallTargets target durations, and at least hlsStallFloor, without one.
+func (s *hlsStream) fill() error {
+	for len(s.queue) == 0 {
+		if s.ended {
+			return io.EOF
+		}
+
+		if err := s.sleep(reloadDelay(s.target, s.grew) - s.now().Sub(s.loadedAt)); err != nil {
+			return err
+		}
+
+		if err := s.persist(s.reload); err != nil {
+			return err
+		}
+
+		stallAfter := max(hlsStallTargets*s.target, hlsStallFloor)
+		if len(s.queue) == 0 && !s.ended && s.now().Sub(s.grewAt) >= stallAfter {
+			return errHLSStalled
+		}
+	}
+
+	return nil
+}
+
+// persist runs attempt and, once the stream has started, runs it again after
+// each hlsBackoff wait while it fails transiently.
+func (s *hlsStream) persist(attempt func() error) error {
+	err := attempt()
+
+	for _, delay := range hlsBackoff {
+		if err == nil || !s.transient(err) {
+			return err
+		}
+
+		if err := s.sleep(delay); err != nil {
+			return err
+		}
+
+		err = attempt()
+	}
+
+	return err
+}
+
+// transient reports a failure worth a retry on a started stream: a 5xx
+// answer, or a transport failure or timeout the dial policy did not refuse.
+func (s *hlsStream) transient(err error) bool {
+	var (
+		status *hlsStatusError
+		fetch  *hlsFetchError
+	)
+
+	switch {
+	case !s.started || s.ctx.Err() != nil:
+		return false
+	case errors.As(err, &status):
+		return status.status >= 500
+	case errors.Is(err, ErrBlockedAddress),
+		errors.Is(err, ErrRefusedRequest),
+		errors.Is(err, ErrBlockedRedirect),
+		errors.Is(err, ErrTooManyRedirects):
+		return false
+	}
+
+	return errors.As(err, &fetch)
+}
+
+// sleep waits d on the stream's clock, or until the stream ends.
+func (s *hlsStream) sleep(d time.Duration) error {
+	if d <= 0 {
 		return nil
 	}
 
 	select {
-	case <-s.after(delay):
+	case <-s.after(d):
 		return nil
 	case <-s.ctx.Done():
 		return context.Cause(s.ctx)
@@ -561,22 +724,26 @@ func (s *hlsStream) reload() error {
 	return nil
 }
 
-// apply takes a media playlist loaded from from: the first one queues the
-// live edge, every later one the segments after the last handed out, which
-// is the window's start when the stream fell behind it (RFC 8216 6.3.5). A
-// window that ends below the last segment handed out means the provider
-// restarted its numbering, so the stream starts over at its live edge rather
-// than wait for numbers it will not reach again.
+// apply takes a media playlist loaded from from. The first one, or one whose
+// numbering restarted, queues its live edge (RFC 8216 6.3.3), the whole
+// window when it is ended; every later one queues the segments after the
+// last handed out (6.3.5), at most hlsMaxQueue of the newest, so a stream
+// that fell behind skips ahead.
 func (s *hlsStream) apply(list playlist, from *url.URL) {
 	window := list.segments
-	restarted := len(window) > 0 && window[len(window)-1].sequence < s.last
 
-	if s.last < 0 || restarted {
-		window = window[max(0, len(window)-hlsLiveEdge):]
-	} else if at := slices.IndexFunc(window, func(seg hlsSegment) bool { return seg.sequence > s.last }); at >= 0 {
-		window = window[at:]
-	} else {
-		window = nil
+	switch {
+	case s.last < 0 || s.restarted(window):
+		if !list.ended {
+			window = window[max(0, len(window)-hlsLiveEdge):]
+		}
+	default:
+		at := slices.IndexFunc(window, func(seg hlsSegment) bool { return seg.sequence > s.last })
+		if at < 0 {
+			at = len(window)
+		}
+
+		window = window[max(at, len(window)-hlsMaxQueue):]
 	}
 
 	s.media = from
@@ -584,6 +751,21 @@ func (s *hlsStream) apply(list playlist, from *url.URL) {
 	s.ended = list.ended
 	s.queue = window
 	s.grew = len(window) > 0
+
+	if s.grew {
+		s.grewAt = s.loadedAt
+	}
+}
+
+// restarted reports a window that ends further below the last segment handed
+// out than a stale copy of the playlist could, by more than its own length
+// and more than the live edge: the provider restarted its numbering.
+func (s *hlsStream) restarted(window []hlsSegment) bool {
+	if len(window) == 0 {
+		return false
+	}
+
+	return window[len(window)-1].sequence < s.last-int64(max(len(window), hlsLiveEdge))
 }
 
 // fetch GETs target whole, up to limit bytes, and returns the body with the
