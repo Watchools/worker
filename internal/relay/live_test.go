@@ -890,24 +890,301 @@ func TestAnAnswerThatIsNotMPEGTSIsUnsupported(t *testing.T) {
 	lh := newLiveHarness(t)
 	relayURL := lh.open(xtream())
 
-	lh.respond = func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
-		_, _ = io.WriteString(w, "#EXTM3U\n")
+	answer := func(contentType, body string) func(w http.ResponseWriter, r *http.Request) {
+		return func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", contentType)
+			_, _ = io.WriteString(w, body)
+		}
 	}
 
-	assertError(t, lh.postLive(relayURL, map[string]string{"stream_id": streamID}), http.StatusUnprocessableEntity,
-		"unsupported_format")
+	for name, respond := range map[string]func(w http.ResponseWriter, r *http.Request){
+		"a document typed as a playlist": answer(playlistType, "<html>not a playlist</html>"),
+		"a bare playlist header":         answer(playlistType, "#EXTM3U\n"),
+		"a document typed as text":       answer("text/plain; charset=utf-8", "<html>not a playlist</html>"),
+		"a document typed as bytes":      answer("application/octet-stream", strings.Repeat("<html>", 1000)),
+	} {
+		lh.respond = respond
 
-	lh.respond = func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/octet-stream")
-		_, _ = w.Write(bytes.Repeat([]byte("<html>"), 1000))
+		resp := lh.postLive(relayURL, map[string]string{"stream_id": streamID})
+		if resp.StatusCode != http.StatusUnprocessableEntity {
+			t.Fatalf("%s: status = %d, want 422", name, resp.StatusCode)
+		}
+
+		assertError(t, resp, http.StatusUnprocessableEntity, "unsupported_format")
 	}
-
-	assertError(t, lh.postLive(relayURL, map[string]string{"stream_id": streamID}), http.StatusUnprocessableEntity,
-		"unsupported_format")
 
 	if len(lh.ffmpeg.started()) != 0 {
 		t.Fatal("ffmpeg started for a non-TS answer")
+	}
+}
+
+// hlsLiveSegment is segment n of an HLS test channel: eight TS packets, so
+// three segments outgrow the probe head.
+func hlsLiveSegment(n int) []byte {
+	var segment []byte
+	for k := range 8 {
+		segment = append(segment, tsPacket(n*8+k)...)
+	}
+
+	return segment
+}
+
+// hlsLiveSegments is segments first..last of an HLS test channel, joined.
+func hlsLiveSegments(first, last int) []byte {
+	var joined []byte
+	for n := first; n <= last; n++ {
+		joined = append(joined, hlsLiveSegment(n)...)
+	}
+
+	return joined
+}
+
+// serveHLS answers each path of playlists with its body typed contentType
+// (no Content-Type at all when empty), and a path ending /seg/<n>.ts with
+// hlsLiveSegment(n), or through segment when set; anything else is 404.
+func serveHLS(
+	contentType string,
+	playlists map[string]string,
+	segment func(w http.ResponseWriter, r *http.Request, n int),
+) func(w http.ResponseWriter, r *http.Request) {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if body, ok := playlists[r.URL.Path]; ok {
+			// A nil entry stops net/http sniffing a type of its own.
+			w.Header()["Content-Type"] = nil
+			if contentType != "" {
+				w.Header().Set("Content-Type", contentType)
+			}
+
+			_, _ = io.WriteString(w, body)
+
+			return
+		}
+
+		_, tail, found := strings.Cut(r.URL.Path, "/seg/")
+		n, err := strconv.Atoi(strings.TrimSuffix(tail, ".ts"))
+
+		switch {
+		case !found || err != nil:
+			http.NotFound(w, r)
+		case segment != nil:
+			segment(w, r, n)
+		default:
+			w.Header().Set("Content-Type", "video/mp2t")
+			_, _ = w.Write(hlsLiveSegment(n))
+		}
+	}
+}
+
+// startEntry starts the M3U entry on relayURL, expecting 200 and the hls_url
+// of channel 0, and returns the run.
+func (lh *liveHarness) startEntry(relayURL, entry string) *fakeLiveRun {
+	lh.t.Helper()
+
+	resp := lh.postLive(relayURL, map[string]string{"entry_url": entry})
+	assertStatus(lh.t, resp, http.StatusOK)
+
+	var answer struct {
+		HLSURL string `json:"hls_url"`
+	}
+
+	if err := json.NewDecoder(resp.Body).Decode(&answer); err != nil {
+		lh.t.Fatalf("decode: %v", err)
+	}
+
+	if answer.HLSURL != relayURL+"/live/0/master.m3u8" {
+		lh.t.Fatalf("hls_url = %q, want %s/live/0/master.m3u8", answer.HLSURL, relayURL)
+	}
+
+	return lh.lastRun()
+}
+
+// assertPiped fails unless ffmpeg's stdin began with want, the probe saw its
+// head, and the upstream saw paths in order, each with the session's agent.
+func (lh *liveHarness) assertPiped(run *fakeLiveRun, want []byte, paths []string) {
+	lh.t.Helper()
+
+	if got := run.readBytes(lh.t, len(want)); !bytes.Equal(got[:len(want)], want) {
+		lh.t.Fatal("ffmpeg's stdin is not the segments in order")
+	}
+
+	if heads := lh.probed(); len(heads) != 1 || !bytes.Equal(heads[0], want[:headBytes]) {
+		lh.t.Fatal("the probe did not see the first segments' head")
+	}
+
+	seen := []string{}
+	for _, request := range lh.seen() {
+		seen = append(seen, request.path)
+
+		if request.header.Get("User-Agent") != agent {
+			lh.t.Fatalf("%s User-Agent = %q, want the session's", request.path, request.header.Get("User-Agent"))
+		}
+	}
+
+	if !slices.Equal(seen, paths) {
+		lh.t.Fatalf("upstream saw %q, want %q", seen, paths)
+	}
+}
+
+func TestAnM3UEntryThatIsAnHLSPlaylistStarts(t *testing.T) {
+	lh := newLiveHarness(t)
+	relayURL := lh.open(m3u(""))
+
+	lh.respond = serveHLS(playlistType, map[string]string{
+		"/ch/9.m3u8": mediaPlaylist(10, 0, 5, false),
+	}, nil)
+
+	run := lh.startEntry(relayURL, "http://epg.example.test/ch/9.m3u8?token=entry-5c")
+
+	lh.assertPiped(run, hlsLiveSegments(3, 5), []string{
+		"/ch/9.m3u8",
+		"/ch/seg/3.ts",
+		"/ch/seg/4.ts",
+		"/ch/seg/5.ts",
+	})
+
+	if strings.Contains(lh.logs.String(), "entry-5c") {
+		t.Fatalf("logs carry the entry token:\n%s", lh.logs.String())
+	}
+
+	lh.assertClean(relayURL)
+}
+
+func TestAnHLSMasterEntryStartsItsChosenVariant(t *testing.T) {
+	lh := newLiveHarness(t)
+	relayURL := lh.open(m3u(""))
+
+	lh.respond = serveHLS(playlistType, map[string]string{
+		"/ch/9.m3u8": "#EXTM3U\n" +
+			"#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360\nv/360.m3u8\n" +
+			"#EXT-X-STREAM-INF:BANDWIDTH=15000000,RESOLUTION=3840x2160\nv/2160.m3u8\n" +
+			"#EXT-X-STREAM-INF:BANDWIDTH=5000000,RESOLUTION=1920x1080\nv/1080.m3u8\n",
+		"/ch/v/1080.m3u8": mediaPlaylist(10, 0, 2, false),
+	}, nil)
+
+	run := lh.startEntry(relayURL, "http://epg.example.test/ch/9.m3u8")
+
+	lh.assertPiped(run, hlsLiveSegments(0, 2), []string{
+		"/ch/9.m3u8",
+		"/ch/v/1080.m3u8",
+		"/ch/v/seg/0.ts",
+		"/ch/v/seg/1.ts",
+		"/ch/v/seg/2.ts",
+	})
+}
+
+func TestAnXtreamChannelWithoutATSStreamStartsThroughItsPlaylist(t *testing.T) {
+	lh := newLiveHarness(t)
+	relayURL := lh.open(xtream())
+	channel := "/live/" + username + "/" + password + "/" + streamID
+
+	lh.respond = serveHLS(playlistType, map[string]string{
+		channel + ".m3u8": mediaPlaylist(10, 0, 2, false),
+	}, nil)
+
+	lh.switchTo(relayURL, streamID)
+
+	lh.assertPiped(lh.lastRun(), hlsLiveSegments(0, 2), []string{
+		channel + ".ts",
+		channel + ".m3u8",
+		"/live/" + username + "/" + password + "/seg/0.ts",
+		"/live/" + username + "/" + password + "/seg/1.ts",
+		"/live/" + username + "/" + password + "/seg/2.ts",
+	})
+
+	lh.assertClean(relayURL)
+}
+
+func TestAPlaylistIsKnownByItsTypeOrItsFirstLine(t *testing.T) {
+	for _, contentType := range []string{
+		"Application/X-MPEGURL; charset=utf-8",
+		"audio/mpegurl",
+		"text/plain; charset=utf-8",
+		"application/octet-stream",
+		"",
+	} {
+		t.Run(contentType, func(t *testing.T) {
+			lh := newLiveHarness(t)
+			relayURL := lh.open(m3u(""))
+
+			lh.respond = serveHLS(contentType, map[string]string{
+				"/ch/9": "\xEF\xBB\xBF\r\n" + mediaPlaylist(10, 0, 2, false),
+			}, nil)
+
+			run := lh.startEntry(relayURL, "http://epg.example.test/ch/9")
+
+			lh.assertPiped(run, hlsLiveSegments(0, 2), []string{
+				"/ch/9",
+				"/ch/seg/0.ts",
+				"/ch/seg/1.ts",
+				"/ch/seg/2.ts",
+			})
+		})
+	}
+}
+
+func TestAnHLSChannelThatCannotStartAnswersWhy(t *testing.T) {
+	refuse := func(status int) func(w http.ResponseWriter, r *http.Request, n int) {
+		return func(w http.ResponseWriter, _ *http.Request, _ int) {
+			http.Error(w, "refused for "+username, status)
+		}
+	}
+
+	cases := []struct {
+		name     string
+		playlist string
+		segment  func(w http.ResponseWriter, r *http.Request, n int)
+		status   int
+		body     string
+	}{
+		{
+			name: "an init section",
+			playlist: "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-MAP:URI=\"init.mp4\"\n" +
+				"#EXTINF:4,\nseg/0.ts\n",
+			status: http.StatusUnprocessableEntity,
+			body:   `{"error":"unsupported_format"}`,
+		},
+		{
+			name:     "a busy provider",
+			playlist: mediaPlaylist(10, 0, 2, false),
+			segment:  refuse(providerBusy),
+			status:   http.StatusServiceUnavailable,
+			body:     `{"error":"provider_busy"}`,
+		},
+		{
+			name:     "a missing segment",
+			playlist: mediaPlaylist(10, 0, 2, false),
+			segment:  refuse(http.StatusNotFound),
+			status:   http.StatusBadGateway,
+			body:     `{"error":"upstream_status","status":404}`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			lh := newLiveHarness(t)
+			relayURL := lh.open(m3u(""))
+
+			lh.respond = serveHLS(playlistType, map[string]string{
+				"/ch/9.m3u8": tc.playlist,
+			}, tc.segment)
+
+			resp := lh.postLive(relayURL, map[string]string{"entry_url": "http://epg.example.test/ch/9.m3u8"})
+			assertStatus(t, resp, tc.status)
+
+			if body := readAll(t, resp); body != tc.body+"\n" {
+				t.Fatalf("body = %q, want %s", body, tc.body)
+			}
+
+			if len(lh.ffmpeg.started()) != 0 {
+				t.Fatal("ffmpeg started for a refused channel")
+			}
+
+			if open, _ := lh.conns.counts(); open != 0 {
+				t.Fatalf("%d upstream connections open after a refused channel", open)
+			}
+
+			lh.assertClean(relayURL)
+		})
 	}
 }
 
@@ -1270,6 +1547,48 @@ func TestLiveWithAllowLANReachesTheProviderHostAndNoOtherPrivateHost(t *testing.
 	lh.assertClean(relayURL)
 }
 
+// serveChannelAsHLS answers the Xtream .ts URL with an ended media playlist
+// over raw split at packet boundaries into three segments, so the whole
+// channel is the live edge, and seg/<n>.ts with segment n.
+func serveChannelAsHLS(raw []byte) func(w http.ResponseWriter, r *http.Request) {
+	const parts = 3
+
+	per := len(raw) / 188 / parts * 188
+	segments := [][]byte{
+		raw[:per],
+		raw[per : 2*per],
+		raw[2*per:],
+	}
+
+	playlist := "#EXTM3U\n#EXT-X-TARGETDURATION:4\n"
+	for n := range parts {
+		playlist += "#EXTINF:3.3,\nseg/" + strconv.Itoa(n) + ".ts\n"
+	}
+
+	playlist += "#EXT-X-ENDLIST\n"
+
+	return func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/"+streamID+".ts") {
+			w.Header().Set("Content-Type", playlistType)
+			_, _ = io.WriteString(w, playlist)
+
+			return
+		}
+
+		_, tail, _ := strings.Cut(r.URL.Path, "/seg/")
+
+		n, err := strconv.Atoi(strings.TrimSuffix(tail, ".ts"))
+		if err != nil || n < 0 || n >= parts {
+			http.NotFound(w, r)
+
+			return
+		}
+
+		w.Header().Set("Content-Type", "video/mp2t")
+		_, _ = w.Write(segments[n])
+	}
+}
+
 // TestLiveThroughRealFFmpeg pipes a generated channel through the real
 // ffprobe and ffmpeg and checks the first segment is h264 and aac.
 func TestLiveThroughRealFFmpeg(t *testing.T) {
@@ -1286,10 +1605,18 @@ func TestLiveThroughRealFFmpeg(t *testing.T) {
 		}
 	}
 
-	for name, video := range map[string][]string{
-		"h264 is copied":      {"-c:v", "libx264", "-preset", "ultrafast", "-g", "25"},
-		"mpeg2 is transcoded": {"-c:v", "mpeg2video", "-g", "25"},
+	h264 := []string{"-c:v", "libx264", "-preset", "ultrafast", "-g", "25"}
+
+	for name, tc := range map[string]struct {
+		video []string
+		hls   bool
+	}{
+		"h264 is copied":      {video: h264},
+		"mpeg2 is transcoded": {video: []string{"-c:v", "mpeg2video", "-g", "25"}},
+		"hls is read":         {video: h264, hls: true},
 	} {
+		video := tc.video
+
 		t.Run(name, func(t *testing.T) {
 			channel := filepath.Join(t.TempDir(), "channel.ts")
 			args := slices.Concat([]string{
@@ -1320,6 +1647,10 @@ func TestLiveThroughRealFFmpeg(t *testing.T) {
 			lh.respond = func(w http.ResponseWriter, _ *http.Request) {
 				w.Header().Set("Content-Type", "video/mp2t")
 				_, _ = w.Write(raw)
+			}
+
+			if tc.hls {
+				lh.respond = serveChannelAsHLS(raw)
 			}
 
 			hlsURL := lh.switchTo(lh.open(xtream()), streamID)
