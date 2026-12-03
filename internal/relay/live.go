@@ -1,6 +1,7 @@
 package relay
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -16,6 +17,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -60,6 +62,9 @@ const (
 	// providerBusy is the status a one-connection panel answers while
 	// another stream of the login is open (mpv_engine.dart's 509 wait).
 	providerBusy = 509
+	// playlistSniff is how much of an untyped or generic answer is peeked
+	// at for an #EXTM3U header, leading BOM and whitespace included.
+	playlistSniff = 1024
 
 	probeTimeout = 15 * time.Second
 	liveSweep    = time.Second
@@ -81,6 +86,7 @@ var (
 	errClientGone  = errors.New("relay: live request gone")
 	errFinished    = errors.New("relay: live channel finished")
 	errNoVideo     = errors.New("relay: live head has no video")
+	errNotMPEGTS   = errors.New("relay: live head is not MPEG-TS")
 )
 
 // LiveStarter starts ffmpeg with args, stdin feeding it. It owns stdin and
@@ -224,8 +230,8 @@ func NewLive(config LiveConfig) *Live {
 func (l *Live) Start(w http.ResponseWriter, r *http.Request, session *Session) {
 	deadline := time.Now().Add(l.firstWait)
 
-	// 1. Build the upstream URL; a body the relay refuses stops nothing.
-	target, label, code := liveTarget(w, r, session)
+	// 1. Build the upstream URLs; a body the relay refuses stops nothing.
+	targets, label, code := liveTarget(w, r, session)
 	if code != "" {
 		writeError(w, http.StatusBadRequest, code)
 
@@ -247,7 +253,7 @@ func (l *Live) Start(w http.ResponseWriter, r *http.Request, session *Session) {
 	}
 
 	// 3. Fetch, probe and start ffmpeg, then wait for its first segment.
-	failure := l.open(r, session, ch, target)
+	failure := l.open(r, session, ch, targets)
 	if failure == nil {
 		failure = l.awaitFirstSegment(r, ch, deadline)
 	}
@@ -341,9 +347,11 @@ type liveRequest struct {
 	EntryURL *string `json:"entry_url"`
 }
 
-// liveTarget is the upstream URL of the body's channel and the name a log
-// line may give it, or the error code to answer 400 with.
-func liveTarget(w http.ResponseWriter, r *http.Request, session *Session) (*url.URL, string, string) {
+// liveTarget is the upstream URLs of the body's channel, in the order they are
+// tried, and the name a log line may give it, or the error code to answer 400
+// with. An Xtream channel is its .ts stream, then its .m3u8 playlist; an M3U
+// entry is its own URL alone.
+func liveTarget(w http.ResponseWriter, r *http.Request, session *Session) ([]*url.URL, string, string) {
 	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxLiveBody))
 
 	var body liveRequest
@@ -362,7 +370,12 @@ func liveTarget(w http.ResponseWriter, r *http.Request, session *Session) (*url.
 			return nil, "", "invalid_stream"
 		}
 
-		return xtreamLiveURL(session, *body.StreamID), "stream " + *body.StreamID, ""
+		targets := []*url.URL{
+			xtreamLiveURL(session, *body.StreamID, ".ts"),
+			xtreamLiveURL(session, *body.StreamID, ".m3u8"),
+		}
+
+		return targets, "stream " + *body.StreamID, ""
 	case SourceM3U:
 		if body.EntryURL == nil || body.StreamID != nil {
 			return nil, "", "invalid_request"
@@ -375,7 +388,7 @@ func liveTarget(w http.ResponseWriter, r *http.Request, session *Session) (*url.
 
 		entry.Fragment = ""
 
-		return entry, "an M3U entry", ""
+		return []*url.URL{entry}, "an M3U entry", ""
 	}
 
 	return nil, "", "invalid_request"
@@ -397,17 +410,17 @@ func validStreamID(id string) bool {
 	return true
 }
 
-// xtreamLiveURL is {base}/live/{user}/{pass}/{id}.ts on the session's panel,
-// the login escaped as path segments.
-func xtreamLiveURL(session *Session, id string) *url.URL {
+// xtreamLiveURL is {base}/live/{user}/{pass}/{id}{extension} on the session's
+// panel, the login escaped as path segments.
+func xtreamLiveURL(session *Session, id string, extension string) *url.URL {
 	credential := session.credential
 	target := *session.base
 	prefix := strings.TrimSuffix(target.Path, "/")
 	rawPrefix := strings.TrimSuffix(target.EscapedPath(), "/")
 
-	target.Path = prefix + "/live/" + credential.Username + "/" + credential.Password + "/" + id + ".ts"
+	target.Path = prefix + "/live/" + credential.Username + "/" + credential.Password + "/" + id + extension
 	target.RawPath = rawPrefix + "/live/" + url.PathEscape(credential.Username) + "/" +
-		url.PathEscape(credential.Password) + "/" + id + ".ts"
+		url.PathEscape(credential.Password) + "/" + id + extension
 
 	return &target
 }
@@ -531,6 +544,9 @@ type liveFailure struct {
 	status   int
 	code     string
 	upstream int
+	// fallback marks an answer that is no channel at this URL, so the next
+	// target of the channel may still be one.
+	fallback bool
 }
 
 func (f *liveFailure) body() map[string]any {
@@ -549,9 +565,10 @@ func failed(status int, code string) *liveFailure {
 	return &liveFailure{status: status, code: code}
 }
 
-// open fetches target for ch, probes its head and starts ffmpeg on it; on
-// success the run goroutine owns ch, else ch is finished on return.
-func (l *Live) open(r *http.Request, session *Session, ch *channel, target *url.URL) *liveFailure {
+// open fetches the channel from targets for ch, probes its head and starts
+// ffmpeg on it; on success the run goroutine owns ch, else ch is finished on
+// return.
+func (l *Live) open(r *http.Request, session *Session, ch *channel, targets []*url.URL) *liveFailure {
 	// 1. The open ends at its deadline, or when the POST is abandoned.
 	timer := time.AfterFunc(l.openTimeout, func() { ch.cancel(errOpenTimeout) })
 	defer timer.Stop()
@@ -559,35 +576,27 @@ func (l *Live) open(r *http.Request, session *Session, ch *channel, target *url.
 	stopWatch := context.AfterFunc(r.Context(), func() { ch.cancel(errClientGone) })
 	defer stopWatch()
 
-	// 2. Fetch from nothing the browser sent but the session's user agent.
-	// The session's own host, the Xtream panel or the M3U playlist's, is the
-	// one relay-allow-lan may reach on the home network; an entry elsewhere
-	// stays public-only.
+	// 2. The session's own host, the Xtream panel or the M3U playlist's, is
+	// the one relay-allow-lan may reach on the home network; an entry
+	// elsewhere stays public-only.
 	ctx := WithLANHost(ch.ctx, session.base.Hostname())
 
-	upstream, err := http.NewRequestWithContext(ctx, http.MethodGet, target.String(), nil)
-	if err != nil {
-		ch.finish()
+	// 3. Try each target while the one before answered no channel; the last
+	// failure is the answer. Each failed target's body is closed first.
+	var (
+		body    io.ReadCloser
+		head    []byte
+		failure *liveFailure
+	)
 
-		return failed(http.StatusBadGateway, "upstream_failed")
+	for _, target := range targets {
+		body, head, failure = l.fetchChannel(ctx, session, ch, target)
+		if failure == nil || !failure.fallback {
+			break
+		}
 	}
 
-	if session.userAgent != "" {
-		upstream.Header.Set("User-Agent", session.userAgent)
-	}
-
-	resp, err := ch.client.Do(upstream)
-	if err != nil {
-		failure := openError(ch, err)
-		ch.finish()
-
-		return failure
-	}
-
-	// 3. Read and check the head; every failure past here closes the body.
-	head, failure := l.readHead(ch, resp)
 	if failure != nil {
-		_ = resp.Body.Close()
 		ch.finish()
 
 		return failure
@@ -596,41 +605,186 @@ func (l *Live) open(r *http.Request, session *Session, ch *channel, target *url.
 	// 4. Start ffmpeg on a pipe the run goroutine fills.
 	process, stdin, failure := l.launch(ch, head)
 	if failure != nil {
-		_ = resp.Body.Close()
+		_ = body.Close()
 		ch.finish()
 
 		return failure
 	}
 
-	go l.run(session, ch, process, stdin, head, resp.Body)
+	go l.run(session, ch, process, stdin, head, body)
 
 	return nil
 }
 
-// readHead refuses an upstream answer that is no MPEG-TS channel and returns
-// the first headBytes of one.
-func (l *Live) readHead(ch *channel, resp *http.Response) ([]byte, *liveFailure) {
-	switch {
-	case resp.StatusCode == providerBusy:
-		return nil, failed(http.StatusServiceUnavailable, "provider_busy")
-	case resp.StatusCode < 200 || resp.StatusCode > 299:
-		return nil, &liveFailure{status: http.StatusBadGateway, code: "upstream_status", upstream: resp.StatusCode}
-	case !streamContentType(resp.Header.Get("Content-Type")):
-		return nil, failed(http.StatusUnprocessableEntity, "unsupported_format")
+// fetchChannel GETs target and returns the channel's MPEG-TS, the answer's
+// body or, when the answer is an HLS playlist, the stream of its segments,
+// with its head already read off. On failure nothing stays open.
+func (l *Live) fetchChannel(
+	ctx context.Context,
+	session *Session,
+	ch *channel,
+	target *url.URL,
+) (io.ReadCloser, []byte, *liveFailure) {
+	// 1. Fetch with nothing the browser sent but the session's user agent.
+	upstream, err := http.NewRequestWithContext(ctx, http.MethodGet, target.String(), nil)
+	if err != nil {
+		return nil, nil, failed(http.StatusBadGateway, "upstream_failed")
 	}
 
-	head := make([]byte, l.headBytes)
+	if session.userAgent != "" {
+		upstream.Header.Set("User-Agent", session.userAgent)
+	}
 
-	n, err := io.ReadFull(resp.Body, head)
-	head = head[:n]
+	resp, err := ch.client.Do(upstream)
+	if err != nil {
+		return nil, nil, openError(ch, err)
+	}
+
+	// 2. A refusal is named by its status before anything is read.
+	switch {
+	case resp.StatusCode == providerBusy:
+		_ = resp.Body.Close()
+
+		return nil, nil, failed(http.StatusServiceUnavailable, "provider_busy")
+	case resp.StatusCode < 200 || resp.StatusCode > 299:
+		_ = resp.Body.Close()
+
+		return nil, nil, &liveFailure{
+			status:   http.StatusBadGateway,
+			code:     "upstream_status",
+			upstream: resp.StatusCode,
+			fallback: true,
+		}
+	}
+
+	// 3. A playlist is read through its segments; any other answer may be
+	// MPEG-TS. The peeked bytes stay in the body either way.
+	contentType := resp.Header.Get("Content-Type")
+	peeked := &peekedBody{Reader: bufio.NewReader(resp.Body), Closer: resp.Body}
+	playlist := playlistAnswer(contentType, peeked.Reader)
+
+	var (
+		body     io.ReadCloser = peeked
+		headFrom io.Reader     = peeked
+	)
+
+	switch {
+	case playlist:
+		resp.Body = peeked
+
+		stream, err := newHLSStream(ctx, ch.client, session.userAgent, resp)
+		if err != nil {
+			return nil, nil, hlsFailure(ch, err)
+		}
+
+		// The head comes from the segments fetched at the live edge; ffprobe
+		// does with fewer bytes rather than the open waiting for a reload.
+		body, headFrom = stream, stream.fetched()
+	case !streamContentType(contentType):
+		_ = peeked.Close()
+
+		return nil, nil, &liveFailure{
+			status:   http.StatusUnprocessableEntity,
+			code:     "unsupported_format",
+			fallback: true,
+		}
+	}
+
+	// 4. Read and check the head.
+	head, err := l.readHead(headFrom)
+	if err != nil {
+		_ = body.Close()
+
+		return nil, nil, headFailure(ch, err, playlist)
+	}
+
+	return body, head, nil
+}
+
+// headFailure maps a failed head read to its answer. An answer that is
+// neither a playlist nor MPEG-TS leaves the next target to try; a playlist's
+// segments do not, and their failures are named as at the HLS start.
+func headFailure(ch *channel, err error, playlist bool) *liveFailure {
+	switch {
+	case ch.ctx.Err() != nil:
+		return openError(ch, err)
+	case errors.Is(err, errNotMPEGTS):
+		return &liveFailure{
+			status:   http.StatusUnprocessableEntity,
+			code:     "unsupported_format",
+			fallback: !playlist,
+		}
+	case playlist:
+		return hlsFailure(ch, err)
+	}
+
+	return failed(http.StatusBadGateway, "upstream_unreachable")
+}
+
+// peekedBody is an answer's body read through the buffer that peeked at it.
+type peekedBody struct {
+	*bufio.Reader
+	io.Closer
+}
+
+// playlistAnswer reports an answer that is an HLS playlist: one typed as one,
+// or one of any type but MPEG-TS whose body opens with #EXTM3U, which it
+// peeks at without consuming. Providers type playlists loosely, so the body
+// decides; an MPEG-TS stream is never held up by a peek.
+func playlistAnswer(contentType string, body *bufio.Reader) bool {
+	// An unparsable type yields "" and is sniffed like a missing one.
+	mediaType, _, _ := mime.ParseMediaType(contentType)
+
+	switch mediaType {
+	case "application/vnd.apple.mpegurl", "application/x-mpegurl", "audio/mpegurl", "audio/x-mpegurl":
+		return true
+	case "video/mp2t":
+		return false
+	}
+
+	// A short body peeks short with an error; what arrived still counts.
+	start, _ := body.Peek(playlistSniff)
+	_, ok := playlistText(start)
+
+	return ok
+}
+
+// hlsFailure maps a failed HLS start to its answer: what the relay cannot
+// play is unsupported, a refused fetch is named by its status, and the
+// channel's own end or a transport failure is an open error.
+func hlsFailure(ch *channel, err error) *liveFailure {
+	var status *hlsStatusError
 
 	switch {
 	case ch.ctx.Err() != nil:
-		return nil, openError(ch, err)
+		return openError(ch, err)
+	case errors.Is(err, errHLSUnsupported),
+		errors.Is(err, errHLSMalformed),
+		errors.Is(err, errPlaylistTooLarge),
+		errors.Is(err, errSegmentTooLarge):
+		return failed(http.StatusUnprocessableEntity, "unsupported_format")
+	case errors.As(err, &status) && status.status == providerBusy:
+		return failed(http.StatusServiceUnavailable, "provider_busy")
+	case errors.As(err, &status):
+		return &liveFailure{status: http.StatusBadGateway, code: "upstream_status", upstream: status.status}
+	}
+
+	return openError(ch, err)
+}
+
+// readHead returns the first headBytes of body, fewer when body ends first,
+// or errNotMPEGTS for a head that is no MPEG-TS.
+func (l *Live) readHead(body io.Reader) ([]byte, error) {
+	head := make([]byte, l.headBytes)
+
+	n, err := io.ReadFull(body, head)
+	head = head[:n]
+
+	switch {
 	case err != nil && !errors.Is(err, io.ErrUnexpectedEOF) && !errors.Is(err, io.EOF):
-		return nil, failed(http.StatusBadGateway, "upstream_unreachable")
+		return nil, err
 	case !tsSynced(head):
-		return nil, failed(http.StatusUnprocessableEntity, "unsupported_format")
+		return nil, errNotMPEGTS
 	}
 
 	return head, nil
@@ -993,8 +1147,10 @@ func (l *Live) newChannel(sessionID string, n int) *channel {
 	return ch
 }
 
-// track records every connection dial opens for the channel and refuses one
-// once the channel closed its connections.
+// track records every connection dial opens for the channel, until it
+// closes, and refuses one once the channel closed its connections. An HLS
+// channel dials again and again for as long as it runs, so a closed
+// connection leaves the record.
 func (c *channel) track(dial DialFunc) DialFunc {
 	return func(ctx context.Context, network, address string) (net.Conn, error) {
 		conn, err := dial(ctx, network, address)
@@ -1011,23 +1167,42 @@ func (c *channel) track(dial DialFunc) DialFunc {
 			return nil, errFinished
 		}
 
-		c.conns = append(c.conns, conn)
+		tracked := &trackedConn{Conn: conn, channel: c}
+		c.conns = append(c.conns, tracked)
 
-		return conn, nil
+		return tracked, nil
 	}
 }
 
+// closeConns closes every open connection of the channel; the connections
+// leave the record as they close, outside the lock they take.
 func (c *channel) closeConns() {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-
 	c.closed = true
+	conns := slices.Clone(c.conns)
+	c.mu.Unlock()
 
-	for _, conn := range c.conns {
+	for _, conn := range conns {
 		_ = conn.Close()
 	}
+}
 
-	c.conns = nil
+// trackedConn is a channel connection that leaves the channel's record when
+// it closes.
+type trackedConn struct {
+	net.Conn
+	channel *channel
+	once    sync.Once
+}
+
+func (t *trackedConn) Close() error {
+	t.once.Do(func() {
+		t.channel.mu.Lock()
+		t.channel.conns = slices.DeleteFunc(t.channel.conns, func(conn net.Conn) bool { return conn == t })
+		t.channel.mu.Unlock()
+	})
+
+	return t.Conn.Close()
 }
 
 // finish closes the channel's connections, gives back its encode slot and
